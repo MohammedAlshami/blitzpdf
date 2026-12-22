@@ -430,6 +430,7 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
     r.run(&content, Res { list: vec![p.resources], maps: HashMap::new() });
     r.out.links = nav.links(p.dict, &ctm);
     fix_type3(&mut r.out.chars, all);
+    spread(&mut r.out.chars);
     r.out
 }
 
@@ -767,7 +768,6 @@ impl<'d> Reader<'d, '_> {
         let Some((cell, id, _)) = self.fonts.get(self.st.font) else { return };
         let (cell, id) = (cell.clone(), *id);
         let Some(f) = cell.get() else { return };
-        let from = self.out.chars.len();
         let mut bytes = Vec::new();
         let mut string = |me: &mut Self, s: &[u8]| {
             bytes.clear();
@@ -791,7 +791,6 @@ impl<'d> Reader<'d, '_> {
             }
             _ => {}
         }
-        spread(&mut self.out.chars[from..]);
     }
 
     /// Moves the pen along the line, in text space.
@@ -842,23 +841,33 @@ impl<'d> Reader<'d, '_> {
             if text.is_empty() && w == 0.0 {
                 continue;
             }
+            // Too small to be seen: marks for machines.
+            let tiny = size < 0.5;
             // Along and across the line, from where the last character ended.
+            let mut end = (x2, y2);
             let gap = match self.pen {
                 None => Gap::Jump,
                 Some((px, py)) => {
                     let (dx, dy) = (x - px, y - py);
                     let (a, c) = (dx * ux + dy * uy, (dy * ux - dx * uy).abs());
+                    // An accent over the letter before: the line goes on where the letter ended.
+                    if c < 0.6 * size && a < 0.0 && a > -size && (x2 - px) * ux + (y2 - py) * uy < 0.0 {
+                        end = (px, py);
+                    }
                     if c > 0.6 * size || a < -size {
                         Gap::Jump
-                    } else if self.blank || a > 0.146 * size {
+                    } else if a > if self.blank { 0.05 } else { 0.146 } * size {
+                        // A blank that was drawn and then taken back is none.
                         Gap::Space
                     } else {
                         Gap::None
                     }
                 }
             };
-            self.pen = Some((x2, y2));
-            self.blank = false;
+            if !tiny {
+                self.pen = Some(end);
+            }
+            self.blank &= tiny;
             let mut one = Char {
                 ch: '\u{fffd}',
                 code,
@@ -870,7 +879,7 @@ impl<'d> Reader<'d, '_> {
                 angle,
                 gap,
                 fake_bold: st.mode == 2,
-                hidden: unseen || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
+                hidden: unseen || tiny || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
                 mcid,
             };
@@ -1037,21 +1046,28 @@ impl<'d> Reader<'d, '_> {
 
 /// Text set with extra room between all letters ("A B S T R A C T") is not a
 /// row of one-letter words: only gaps that stand out are word spaces.
-fn spread(c: &mut [Char]) {
-    if c.len() < 5 {
-        return;
-    }
-    let open = c[1..].iter().filter(|c| c.gap == Gap::Space).count();
-    if open * 10 < (c.len() - 1) * 7 {
-        return;
-    }
-    let mut gaps: Vec<f32> = c.windows(2).map(|w| w[1].x0 - w[0].x1).collect();
-    gaps.sort_by(f32::total_cmp);
-    let usual = gaps[gaps.len() / 4];
-    // Drawn blanks between single letters leave whole spaces: also spread.
-    for k in 1..c.len() {
-        if c[k].gap == Gap::Space && c[k].x0 - c[k - 1].x1 < usual + 0.146 * c[k].size && usual < 0.45 * c[k].size {
-            c[k].gap = Gap::None;
+fn spread(all: &mut [Char]) {
+    let mut from = 0;
+    let mut gaps: Vec<f32> = Vec::new();
+    while from < all.len() {
+        let first = all[from];
+        let same = |c: &Char| c.gap != Gap::Jump && c.font == first.font && (c.size - first.size).abs() < 0.01;
+        let n = 1 + all[from + 1..].iter().take_while(|c| same(c)).count();
+        let c = &mut all[from..from + n];
+        from += n;
+        // Vertical or slanted lines have no gaps along x.
+        if n < 5 || first.angle.abs() > 2 {
+            continue;
+        }
+        gaps.clear();
+        gaps.extend(c.windows(2).map(|w| w[1].x0 - w[0].x1));
+        let k = gaps.len() / 3;
+        let usual = *gaps.select_nth_unstable_by(k, f32::total_cmp).1;
+        if usual < 0.07 * first.size || usual > 0.6 * first.size {
+            continue;
+        }
+        for k in 1..n {
+            c[k].gap = if c[k].x0 - c[k - 1].x1 > usual + 0.146 * first.size { Gap::Space } else { Gap::None };
         }
     }
 }
