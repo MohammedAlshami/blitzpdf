@@ -12,6 +12,7 @@ use crate::doc::Doc;
 use crate::font::{Font, LONG};
 use crate::lex;
 use crate::simd::{self, num_back, num_fwd, FRONT};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Readable bytes required after the content (SIMD loads may run over).
@@ -167,6 +168,19 @@ pub struct Interp<'d, 's> {
     /// Matrices of the first `mats.len()` entries of `pending`: their text
     /// has already left the window.
     mats: Vec<M>,
+    /// Resource categories (fonts, XObjects) met on this page.
+    found: Vec<Found<'d>>,
+    /// How much text longer than five bytes per glyph this page may still
+    /// print; stops one-byte codes that expand to half a kilobyte.
+    long_left: usize,
+}
+
+struct Found<'d> {
+    /// Address of the resource dictionary, and the category in it.
+    key: (usize, &'static [u8]),
+    dict: &'d [u8],
+    /// Only for long dictionaries: charts can call 20000 images by name.
+    index: Option<HashMap<&'d [u8], &'d [u8]>>,
 }
 
 /// Interpreter position within one content stream, kept between windows.
@@ -176,20 +190,20 @@ struct Cur<'d> {
     i: usize,
     in_text: bool,
     stack: Vec<State>,
-    /// The /Font resources, read in one go at the first `Tf`.
-    names: Option<Vec<(&'d [u8], &'d [u8])>>,
     /// Direct-mapped cache of loaded fonts, keyed by the bytes of the name.
     quick: [(u64, *const Font); 32],
 }
 
 impl<'d> Cur<'d> {
     fn new(res: &'d [u8], depth: usize) -> Self {
-        Cur { res, depth, i: FRONT, in_text: false, stack: Vec::new(), names: None, quick: [(0, std::ptr::null()); 32] }
+        Cur { res, depth, i: FRONT, in_text: false, stack: Vec::new(), quick: [(0, std::ptr::null()); 32] }
     }
 }
 
 /// History DEFLATE matches may reach back to.
 const HIST: usize = 32768;
+/// A window that has grown to this size is cut, whatever is in it.
+const HUGE: usize = 1 << 26;
 /// Tokens kept before the cursor: no operator reads more than 6 back.
 const BACK: usize = 8;
 
@@ -239,6 +253,8 @@ impl<'d, 's> Interp<'d, 's> {
             moved: true,
             pending: Vec::new(),
             mats: Vec::new(),
+            found: Vec::new(),
+            long_left: 1 << 24,
         };
         let mut cur = Cur::new(p.resources, 0);
         if let Some(c) = lex::get(p.dict, b"Contents") {
@@ -263,10 +279,44 @@ impl<'d, 's> Interp<'d, 's> {
         it.sc.content.push(buf);
     }
 
+    /// The entry `name` of a resource category such as /Font.
+    fn find(&mut self, res: &'d [u8], kind: &'static [u8], name: &[u8]) -> Option<&'d [u8]> {
+        let key = (res.as_ptr() as usize, kind);
+        let k = match self.found.iter().position(|f| f.key == key) {
+            Some(k) => k,
+            None => {
+                let dict = self.doc.get(res, kind).unwrap_or(b"");
+                let dict = &dict[..lex::skip(dict, 0)];
+                if !self.doc.spend(64 + 8 * dict.len()) {
+                    return None;
+                }
+                let index = (dict.len() > 2048).then(|| {
+                    let mut m = HashMap::new();
+                    for (k, v) in lex::dict(dict) {
+                        m.entry(k).or_insert(v); // as with `lex::get`, the first counts
+                    }
+                    m
+                });
+                if self.found.len() == 16 {
+                    self.found.clear();
+                }
+                self.found.push(Found { key, dict, index });
+                self.found.len() - 1
+            }
+        };
+        match &self.found[k].index {
+            Some(m) => m.get(name).copied(),
+            None => lex::get(self.found[k].dict, name),
+        }
+    }
+
     /// `f` is the value of an entry in a /Font resource dictionary.
     fn load_font(&mut self, f: &'d [u8]) -> *const Font {
         let num = lex::reference(f, 0).map_or(0, |r| r.0);
         let hit = self.sc.fonts.iter().position(|x| x.0 == num && num != 0);
+        if hit.is_some_and(|k| k > 64 && !self.doc.spend(k)) {
+            return std::ptr::null();
+        }
         let k = hit.unwrap_or_else(|| {
             let cell = if num != 0 {
                 self.doc.font(num)
@@ -312,7 +362,12 @@ impl<'d, 's> Interp<'d, 's> {
     fn slide(&mut self, cur: &mut Cur<'d>, buf: &mut Vec<u8>, base: usize) -> Option<usize> {
         self.run(buf, cur, false);
         let end = buf.len();
-        let from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
+        let mut from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
+        if end > HUGE {
+            // No honest token is that long (or that far from its operator).
+            from = end - HIST;
+            cur.i = cur.i.max(from);
+        }
         // Worth it only if much goes; else a huge token is under way: grow.
         if from < FRONT + end / 4 {
             return None;
@@ -320,6 +375,7 @@ impl<'d, 's> Interp<'d, 's> {
         for k in self.mats.len()..self.pending.len() {
             self.mats.push(matrix_back(buf, self.pending[k] as usize));
         }
+        self.doc.spend(from - FRONT);
         buf.copy_within(from..end, FRONT);
         buf.truncate(FRONT + end - from);
         cur.i -= from - FRONT;
@@ -345,7 +401,6 @@ impl<'d, 's> Interp<'d, 's> {
         }
         let (res, depth) = (cur.res, cur.depth);
         let mut stack = std::mem::take(&mut cur.stack);
-        let mut names = cur.names.take();
         let quick = &mut cur.quick;
         let mut no_skip = 0; // `q` before this offset is known to hold text
         let (mut in_text, mut i) = (cur.in_text, cur.i);
@@ -443,6 +498,9 @@ impl<'d, 's> Interp<'d, 's> {
                             continue;
                         }
                     }
+                    if self.st.hi - self.st.lo > 16 {
+                        self.settle(b); // else every Q brings them all back
+                    }
                     if stack.len() < 4096 {
                         stack.push(self.st);
                     }
@@ -484,10 +542,7 @@ impl<'d, 's> Interp<'d, 's> {
                         continue;
                     }
                     let n = name_back(b, p);
-                    let names = names.get_or_insert_with(|| {
-                        self.doc.get(res, b"Font").map_or(Vec::new(), |d| lex::dict(d).collect())
-                    });
-                    let f = names.iter().find(|x| x.0 == n).map(|x| x.1);
+                    let f = self.find(res, b"Font", n);
                     self.st.font = f.map_or(std::ptr::null(), |f| self.load_font(f));
                     *slot = (q, self.st.font);
                 }
@@ -531,17 +586,22 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         // Blank stretches are crossed in steps of 32, perhaps past the end.
-        (cur.stack, cur.names, cur.in_text, cur.i) = (stack, names, in_text, i.min(safe));
+        (cur.stack, cur.in_text, cur.i) = (stack, in_text, i.min(safe));
     }
 
     fn form(&mut self, res: &'d [u8], name: &[u8], depth: usize) {
         self.note_end();
         let doc = self.doc;
-        let Some(x) = doc.get(res, b"XObject").and_then(|x| lex::get(x, name)) else { return };
+        let Some(x) = self.find(res, b"XObject", name) else { return };
         let Some((n, _)) = lex::reference(x, 0) else { return };
         let d = doc.obj(n);
-        if lex::get(d, b"Subtype").and_then(lex::name) != Some(b"Form") {
-            return;
+        match lex::get(d, b"Subtype") {
+            Some(s) if lex::name(s) == Some(b"Form") => {}
+            Some(_) => return,
+            None => {
+                doc.spend(4 * lex::skip(d, 0)); // unclosed: that was a long walk
+                return;
+            }
         }
         let mut buf = self.sc.content.pop().unwrap_or_default();
         buf.clear();
@@ -662,7 +722,7 @@ impl<'d, 's> Interp<'d, 's> {
                 let src = b.as_ptr().add(i);
                 let (k, sp) = simd::copy_class(src, r.op, &f.plain);
                 r.op = r.op.add(k);
-                r.w += simd::width_sum(src, k, &f.w);
+                r.w = r.w.wrapping_add(simd::width_sum(src, k, &f.w));
                 r.n += k as i32;
                 r.sp += sp;
                 i += k;
@@ -730,7 +790,7 @@ impl<'d, 's> Interp<'d, 's> {
     #[inline(always)]
     fn emit(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
         let l = (e >> 40 & 255) as usize;
-        r.w += (e as i64 >> 48) as i32;
+        r.w = r.w.wrapping_add((e as i64 >> 48) as i32);
         r.n += 1;
         if l == LONG as usize {
             self.emit_long(f, e, left, r);
@@ -746,7 +806,11 @@ impl<'d, 's> Interp<'d, 's> {
     #[cold]
     fn emit_long(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
         self.sync(r);
-        self.out.extend_from_slice(f.text(self.doc, e));
+        let t = f.text(self.doc, e);
+        if let Some(n) = self.long_left.checked_sub(t.len()) {
+            self.long_left = n;
+            self.out.extend_from_slice(t);
+        }
         self.make_room(left);
         r.op = self.begin().op;
     }

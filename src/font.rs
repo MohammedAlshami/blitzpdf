@@ -221,23 +221,28 @@ fn code(b: &[u8]) -> u32 {
     b.iter().fold(0, |a, &c| a << 8 | c as u32)
 }
 
+/// Most mappings read from one table. Codes have two bytes, so real tables
+/// stay far below; ranges written to be expanded over and over do not.
+const MAPS: usize = 1 << 18;
+
 /// Calls `f(code, packed text, "")` for each mapping of a ToUnicode CMap, or
-/// `f(code, 0, text)` if the text is too long to pack.
-fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) {
-    let mut i = 0;
+/// `f(code, 0, text)` if the text is too long to pack. Returns the work done.
+fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
+    let (mut i, mut left) = (0, MAPS);
     while let Some(p) = lex::find(b, b"beginbf", i) {
         i = lex::token_end(b, p);
         if p > 0 && (lex::is_reg(b[p - 1]) || b[p - 1] == b'/') {
             continue; // the tail of another word
         }
         match &b[p..i] {
-            b"beginbfchar" => i = cmap_block(b, i, false, &mut f),
-            b"beginbfrange" => i = cmap_block(b, i, true, &mut f),
+            b"beginbfchar" => i = cmap_block(b, i, false, &mut left, &mut f),
+            b"beginbfrange" => i = cmap_block(b, i, true, &mut left, &mut f),
             _ => {}
         }
     }
+    MAPS - left
 }
-fn cmap_block(b: &[u8], mut i: usize, mut range: bool, f: &mut impl FnMut(u32, u64, &str)) -> usize {
+fn cmap_block(b: &[u8], mut i: usize, mut range: bool, left: &mut usize, f: &mut impl FnMut(u32, u64, &str)) -> usize {
     let (mut a, mut n) = ([0u32; 2], 0);
     let (mut d, mut s) = (Vec::new(), String::new());
     let mut text = |f: &mut dyn FnMut(u32, u64, &str), c: u32, d: &[u8]| {
@@ -257,6 +262,7 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, f: &mut impl FnMut(u32, u
                         let e = lex::skip(b, i);
                         d.clear();
                         lex::hex(&b[i + 1..e], &mut d);
+                        d.truncate(512); // the limit the standard gives
                         e
                     }
                 };
@@ -268,6 +274,13 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, f: &mut impl FnMut(u32, u
                 }
                 n = 0;
                 let last = if range { a[1].min(a[0].saturating_add(0xffff)) } else { a[0] };
+                if range {
+                    let each = 1 + if hex.is_none() { d.len() / 8 } else { 0 };
+                    match left.checked_sub((last.saturating_sub(a[0]) as usize + 1) * each) {
+                        Some(n) => *left = n,
+                        None => return b.len(),
+                    }
+                }
                 match hex {
                     Some((u, 4)) => {
                         let mut u = u as u16;
@@ -294,6 +307,7 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, f: &mut impl FnMut(u32, u
                 for (k, v) in lex::array(&b[i..]).enumerate() {
                     d.clear();
                     lex::hex(v, &mut d);
+                    d.truncate(512);
                     text(f, a[0].wrapping_add(k as u32), &d);
                 }
                 n = 0;
@@ -489,6 +503,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
     let be = |i: usize, n: usize| be(b, i, n);
     let t = (0..be(4, 2)?).find(|k| b.get(12 + k * 16..16 + k * 16) == Some(b"cmap"))?;
     let base = be(12 + t * 16 + 8, 4)?;
+    let mut left = MAPS;
     for k in 0..be(base + 2, 2)? {
         let r = base + 4 + k * 8;
         let (pid, eid) = (be(r, 2)?, be(r + 2, 2)?);
@@ -505,6 +520,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
                     let delta = be(s + 16 + n * 4 + q * 2, 2)?;
                     let ro = s + 16 + n * 6 + q * 2;
                     let off = be(ro, 2)?;
+                    left = left.checked_sub(end.saturating_sub(start) + 1)?;
                     for c in start..=end.min(0xfffe) {
                         let g = if off == 0 {
                             c + delta
@@ -522,6 +538,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
                 for q in 0..be(s + 12, 4)?.min(b.len()) {
                     let (c, e, g) = (be(s + 16 + q * 12, 4)?, be(s + 20 + q * 12, 4)?, be(s + 24 + q * 12, 4)?);
                     let first = c;
+                    left = left.checked_sub(e.saturating_sub(c).min(0xffff) + 1)?;
                     for c in c..=e.min(c + 0xffff) {
                         f((g + c - first) as u32, c as u32);
                     }
@@ -621,6 +638,10 @@ impl Font {
             b"Subtype", b"ToUnicode", b"DescendantFonts", b"FontDescriptor", b"BaseFont", b"Encoding",
             b"Widths", b"FirstChar", b"FontMatrix",
         ]);
+        // Fonts that share one big table each expand it anew: pay for it.
+        if !doc.spend(20_000 + 8 * v.iter().flatten().map(|v| v.len()).sum::<usize>()) {
+            return f;
+        }
         with_buf(|tu| {
             if let Some((n, _)) = v[1].and_then(|b| lex::reference(b, 0)) {
                 doc.stream(n, tu, usize::MAX);
@@ -641,11 +662,12 @@ impl Font {
         let long = &mut self.long;
         let base_font = base_font.and_then(lex::name).unwrap_or(b"");
         let mut t = [UNSET; 256];
-        cmap(tu, |c, p, s| {
+        let work = cmap(tu, |c, p, s| {
             if let Some(t) = t.get_mut(c as usize).filter(|_| p != 0 || !s.is_empty()) {
                 *t = if s.is_empty() { p } else { intern(s, long) };
             }
         });
+        doc.spend(32 * work);
         let named = |n: Option<&[u8]>| match n {
             Some(b"WinAnsiEncoding") => Some(&T_WIN),
             Some(b"MacRomanEncoding") => Some(&T_MAC),
@@ -768,6 +790,7 @@ impl Font {
                     *s = *s & TEXT | width(w);
                 }
             };
+            let mut left = MAPS;
             let mut it = lex::array(w).map(|v| doc.resolve(v));
             while let (Some(a), Some(b)) = (it.next(), it.next()) {
                 let a = lex::num(a).unwrap_or(0.0) as usize;
@@ -776,7 +799,10 @@ impl Font {
                         set(a.saturating_add(k), lex::num(doc.resolve(v)).unwrap_or(dw));
                     }
                 } else if let Some(v) = it.next().and_then(lex::num) {
-                    for c in a..=(lex::num(b).unwrap_or(0.0) as usize).min(65535) {
+                    let z = (lex::num(b).unwrap_or(0.0) as usize).min(65535);
+                    let Some(n) = left.checked_sub(z.saturating_sub(a) + 1) else { break };
+                    left = n;
+                    for c in a..=z {
                         set(c, v);
                     }
                 }
@@ -788,6 +814,7 @@ impl Font {
             if let Some((n, _)) = ff {
                 let mut b = Vec::new();
                 doc.stream(n, &mut b, usize::MAX);
+                doc.spend(1 << 20);
                 truetype_cmap(&b, |g, c| {
                     if let Some(c) = char::from_u32(c) {
                         self.set_text(g, pack(c.encode_utf8(&mut [0; 4]).as_bytes()));
@@ -795,10 +822,11 @@ impl Font {
                 });
             }
         } else {
-            cmap(tu, |c, p, s| {
+            let work = cmap(tu, |c, p, s| {
                 let t = if s.is_empty() { p } else { intern(s, &mut self.long) };
                 self.set_text(c, t);
             });
+            doc.spend(32 * work);
         }
     }
 }
