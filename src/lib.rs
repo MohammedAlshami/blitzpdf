@@ -7,7 +7,9 @@ mod doc;
 mod font;
 mod inflate;
 mod interp;
+pub mod layout;
 mod lex;
+pub mod nav;
 mod simd;
 mod tables;
 

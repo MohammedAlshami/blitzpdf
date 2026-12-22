@@ -192,6 +192,11 @@ fn coded_name(font: &[u8], n: &[u8]) -> Option<u64> {
     Some(pack16(c))
 }
 
+/// A character of a text string outside page content (close to WinAnsi).
+pub(crate) fn doc_char(c: u8) -> char {
+    char::from_u32(WIN[c as usize] as u32).filter(|&u| u != '\0').unwrap_or(c as char)
+}
+
 /// Packed text of a text that may be too long to pack.
 fn intern(s: &str, long: &mut Vec<Box<[u8]>>) -> u64 {
     if s.len() <= 5 {

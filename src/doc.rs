@@ -775,6 +775,17 @@ impl<'a> Doc<'a> {
     }
 
     /// All pages in order, with inherited resources applied.
+    /// The pages with their object numbers.
+    pub(crate) fn numbered_pages(&self) -> Vec<(u32, Page<'_>)> {
+        self.pages_from(|n, p| (n, p))
+    }
+    /// The catalog.
+    pub(crate) fn root(&self) -> &[u8] {
+        self.obj(self.root)
+    }
+    pub(crate) fn encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
     pub fn pages(&self) -> Vec<Page<'_>> {
         self.pages_from(|_, p| p)
     }
