@@ -155,7 +155,7 @@ fn label(t: &str) -> Option<String> {
         let more = rest[end..].strip_prefix('.').map_or(0, |r| r.bytes().take_while(|c| c.is_ascii_digit()).count());
         return Some(format!("Table {}", &rest[..end + if more > 0 { more + 1 } else { 0 }]));
     }
-    (gap > 0 && digits > 0 && n.as_bytes()[digits].is_ascii_uppercase()).then(|| format!("Table {}", &n[..digits]))
+    (gap > 0 && digits > 0 && n.as_bytes().get(digits).is_some_and(u8::is_ascii_uppercase)).then(|| format!("Table {}", &n[..digits]))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -684,7 +684,7 @@ mod tests {
     #[test]
     fn labels() {
         for (t, want) in [("Table 1. Results", Some("Table 1")), ("TABLE IV Costs", Some("Table IV")), ("Table S2: x", Some("Table S2")), ("Table 2.1 y", Some("Table 2.1")),
-            ("Table 3Results of", Some("Table 3")), ("Tables 1 and 2", None), ("Table of contents", None), ("Tableau 2", None), ("Table", None)] {
+            ("Table 3Results of", Some("Table 3")), ("Tables 1 and 2", None), ("Table of contents", None), ("Tableau 2", None), ("Table", None), ("Table 1234 x", None)] {
             assert_eq!(label(t).as_deref(), want, "{t}");
         }
     }
