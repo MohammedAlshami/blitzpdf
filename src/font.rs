@@ -38,7 +38,8 @@ pub struct Font {
     pub two: Vec<[u64; 256]>,
     pub wide: bool,
     pub long: Vec<Box<[u8]>>,
-    /// Gap (1/1000 em) from which a jump inside a TJ array is a word space.
+    /// Gap (1/1000 em, with the character spacing) from which a jump inside a
+    /// TJ array is a word space. Fitted on 1.7 million gaps in 400 papers.
     pub space: f32,
     late: Option<Box<Late>>,
 }
@@ -77,7 +78,7 @@ fn width(w: f32) -> u64 {
 const fn packed(t: &[u16; 256]) -> Table {
     let (mut r, mut i) = ([0; 256], 0);
     while i < 256 {
-        r[i] = pack16(t[i]);
+        r[i] = pack16(unprivate(t[i], false));
         i += 1;
     }
     r
@@ -87,6 +88,109 @@ static T_MAC: Table = packed(&MAC);
 static T_STD: Table = packed(&STD);
 static T_SYMBOL: Table = packed(&SYMBOL);
 static T_ZAPF: Table = packed(&ZAPF);
+
+/// Private-use codes Adobe gave to variants of ordinary characters: small caps
+/// and old-style digits, sans/serif (c) (R) TM, bracket pieces; and Symbol
+/// fonts addressed as U+F0xx.
+const fn unprivate(u: u16, symbol: bool) -> u16 {
+    match u {
+        0xf6d9 | 0xf8e9 => 0xa9,
+        0xf6da | 0xf8e8 => 0xae,
+        0xf6db | 0xf8ea => 0x2122,
+        0xf721..=0xf77a | 0xf7a1..=0xf7fe => u - 0xf700, // `Asmall` -> a
+        0xf8e6 => 0x23d0,
+        0xf8e7 => 0x23af,
+        0xf8eb..=0xf8f4 => 0x239b + [0, 1, 2, 6, 7, 8, 12, 13, 14, 15][(u - 0xf8eb) as usize],
+        0xf8f5 => 0x23ae,
+        0xf8f6..=0xf8fe => 0x239b + [3, 4, 5, 9, 10, 11, 16, 17, 18][(u - 0xf8f6) as usize],
+        0xf020..=0xf0ff if symbol => match SYMBOL[(u & 255) as usize] {
+            0 => u,
+            v => unprivate(v, false),
+        },
+        _ => u,
+    }
+}
+/// The same for a packed text, if it is one such character.
+#[inline(always)]
+fn clean(t: u64, symbol: bool) -> u64 {
+    if t & 255 < 0xee || t >> 40 != 3 { t } else { clean_slow(t, symbol) }
+}
+#[cold]
+fn clean_slow(t: u64, symbol: bool) -> u64 {
+    let u = (t & 15) << 12 | (t >> 8 & 63) << 6 | t >> 16 & 63;
+    pack16(unprivate(u as u16, symbol))
+}
+
+/// Names outside Adobe's list that research papers are full of: TeX math
+/// extension fonts (`parenleftBig`, `summationdisplay`) and Mathematical Pi.
+#[cold]
+fn math_name(n: &[u8]) -> Option<u64> {
+    if let Some(k) = n.strip_prefix(b"H").and_then(|d| Some(lex::uint(d, 0)?.0)) {
+        const GREEK: [u16; 18] = [945, 946, 947, 948, 949, 950, 951, 952, 953, 954, 955, 956, 957, 958, 959, 960, 961, 963];
+        let u = match k {
+            9251..=9268 => GREEK[k - 9251],
+            9270 => 0x3c4,
+            9272..=9275 => 0x3c6 + (k - 9272) as u16,
+            9004 => 0x394,
+            11001 => b'+' as u16,
+            11002 => 0x2212,
+            11003 => 0xd7,
+            11005 => b'=' as u16,
+            11006 => 0xb1,
+            11011 => b'~' as u16,
+            11021 => b'<' as u16,
+            11022 => b'>' as u16,
+            11032 => 0x2032,
+            11034 => 0xb0,
+            11349 => 0x2264,
+            11350 => 0x2265,
+            _ => return None,
+        };
+        return Some(pack16(u));
+    }
+    let sizes: [&[u8]; 6] = [b"display", b"text", b"bigg", b"Bigg", b"big", b"Big"];
+    let n = sizes.iter().find_map(|s| n.strip_suffix(*s)).unwrap_or(n);
+    let u = match n {
+        b"angbracketleft" => 0x27e8,
+        b"angbracketright" => 0x27e9,
+        b"floorleft" => 0x230a,
+        b"floorright" => 0x230b,
+        b"ceilingleft" => 0x2308,
+        b"ceilingright" => 0x2309,
+        b"vextendsingle" => b'|' as u16,
+        b"bardbl" | b"vextenddouble" => 0x2016,
+        b"contintegral" => 0x222e,
+        b"coproduct" => 0x2210,
+        b"lessmuch" => 0x226a,
+        b"greatermuch" => 0x226b,
+        _ => return agl(n, 0, n.len()),
+    };
+    Some(pack16(u))
+}
+
+/// `C20`-style names of the 3B2 typesetter (Elsevier, Springer, Nature): the
+/// number is a code in a TeX or Symbol font, told apart by the font's name.
+#[cold]
+fn coded_name(font: &[u8], n: &[u8]) -> Option<u64> {
+    const SYM: &str = "−·×∗÷⋄±∓⊕⊖⊗⊘⊙◯∘•≍≡⊆⊇≤≥≼≽∼≈⊂⊃≪≫≺≻←→";
+    const EXT: &str = "()[]⌊⌋⌈⌉{}⟨⟩|‖/\\()()[]";
+    let d = n.strip_prefix(b"C")?;
+    let (k, e) = lex::uint(d, 0)?;
+    let c = if e != d.len() {
+        return None;
+    } else if contains(font, b"AdvP4C4E74") || contains(font, b"Maths_Symbols") {
+        SYM.chars().nth(k)? as u16
+    } else if contains(font, b"AdvP4C4E46") || contains(font, b"MathsExtension") {
+        EXT.chars().nth(k)? as u16
+    } else if contains(font, b"AdvPSSym") {
+        unprivate(*SYMBOL.get(k)?, false)
+    } else if k == 223 && contains(font, b"AdvT") {
+        0xa9
+    } else {
+        return None;
+    };
+    Some(pack16(c))
+}
 
 /// Packed text of a text that may be too long to pack.
 fn intern(s: &str, long: &mut Vec<Box<[u8]>>) -> u64 {
@@ -140,14 +244,14 @@ fn glyph(b: &[u8], s: usize, e: usize, long: &mut Vec<Box<[u8]>>) -> u64 {
         return b[s] as u64 | 1 << 40;
     }
     // No listed name has a '.' or '_' in it, so trying it whole is safe.
-    agl(b, s, e).unwrap_or_else(|| glyph_parts(&b[s..e], long))
+    agl(b, s, e).map_or_else(|| glyph_parts(&b[s..e], long), |t| clean(t, false))
 }
 #[inline(never)]
 fn glyph_parts(name: &[u8], long: &mut Vec<Box<[u8]>>) -> u64 {
     let mut out = String::new();
     let base = name.split(|&c| c == b'.').next().unwrap_or(b"");
     for part in base.split(|&c| c == b'_') {
-        if let Some(t) = agl(part, 0, part.len()) {
+        if let Some(t) = agl(part, 0, part.len()).map(|t| clean(t, false)) {
             let n = (t >> 40) as usize;
             out.push_str(std::str::from_utf8(&t.to_le_bytes()[..n]).unwrap_or(""));
             continue;
@@ -158,7 +262,11 @@ fn glyph_parts(name: &[u8], long: &mut Vec<Box<[u8]>>) -> u64 {
             .and_then(|h| std::str::from_utf8(h).ok())
             .and_then(|h| u32::from_str_radix(h, 16).ok())
             .and_then(char::from_u32);
-        out.extend(c);
+        if let Some(c) = c {
+            out.push(c);
+        } else if let Some(t) = math_name(part) {
+            out.push_str(std::str::from_utf8(&t.to_le_bytes()[..(t >> 40) as usize]).unwrap_or(""));
+        }
     }
     intern(&out, long)
 }
@@ -190,7 +298,7 @@ fn differences(b: &[u8], mut f: impl FnMut(usize, usize, usize)) {
     }
 }
 
-fn utf16(b: &[u8], out: &mut String) {
+pub fn utf16(b: &[u8], out: &mut String) {
     let u = b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
     out.extend(char::decode_utf16(u).map(|r| r.unwrap_or('\u{fffd}')).filter(|&c| c != '\0'));
 }
@@ -631,7 +739,7 @@ impl Font {
             two: Vec::new(),
             wide: false,
             long: Vec::new(),
-            space: 180.0,
+            space: 146.0,
             late: None,
         };
         let v = gather(d, [
@@ -649,7 +757,8 @@ impl Font {
             let v = v.map(|v| v.map(|v| doc.resolve(v)));
             let sub = v[0].and_then(lex::name).unwrap_or(b"");
             if sub == b"Type0" {
-                f.load_wide(doc, v[2], tu);
+                let symbol = v[4].and_then(lex::name).is_some_and(|n| contains(n, b"Symbol"));
+                f.load_wide(doc, v[2], symbol, tu);
             } else {
                 f.load_simple(doc, sub, &v, tu);
             }
@@ -661,10 +770,11 @@ impl Font {
         let &[_, _, _, desc, base_font, enc, ws, first, matrix] = v;
         let long = &mut self.long;
         let base_font = base_font.and_then(lex::name).unwrap_or(b"");
+        let symbol = contains(base_font, b"Symbol");
         let mut t = [UNSET; 256];
         let work = cmap(tu, |c, p, s| {
             if let Some(t) = t.get_mut(c as usize).filter(|_| p != 0 || !s.is_empty()) {
-                *t = if s.is_empty() { p } else { intern(s, long) };
+                *t = if s.is_empty() { clean(p, symbol) } else { intern(s, long) };
             }
         });
         doc.spend(32 * work);
@@ -685,6 +795,9 @@ impl Font {
                     differences(b, |c, s, e| {
                         if c < 256 && strong[c] == UNSET {
                             t[c] = glyph(b, s, e, long);
+                            if t[c] == 0 && b[s..].starts_with(b"C") {
+                                t[c] = coded_name(base_font, &b[s..e]).unwrap_or(0);
+                            }
                         }
                     });
                 }
@@ -694,7 +807,7 @@ impl Font {
         let mut own;
         let base = if let Some(t) = base {
             t
-        } else if contains(base_font, b"Symbol") {
+        } else if symbol {
             &T_SYMBOL
         } else if contains(base_font, b"Dingbats") {
             &T_ZAPF
@@ -773,7 +886,7 @@ impl Font {
         *s = *s & !TEXT | t;
     }
 
-    fn load_wide(&mut self, doc: &Doc, desc: Option<&[u8]>, tu: &[u8]) {
+    fn load_wide(&mut self, doc: &Doc, desc: Option<&[u8]>, symbol: bool, tu: &[u8]) {
         self.wide = true;
         self.hi = vec![0; 256];
         let desc = desc.and_then(|a| lex::array(a).next());
@@ -823,7 +936,7 @@ impl Font {
             }
         } else {
             let work = cmap(tu, |c, p, s| {
-                let t = if s.is_empty() { p } else { intern(s, &mut self.long) };
+                let t = if s.is_empty() { clean(p, symbol) } else { intern(s, &mut self.long) };
                 self.set_text(c, t);
             });
             doc.spend(32 * work);
@@ -878,7 +991,7 @@ mod tests {
             assert_eq!(agl(&x, 0, x.len()), None);
         }
         for (n, want) in [("A", "A"), ("f_f_i", "ffi"), ("a.alt", "a"), ("uni20AC", "€"), ("u1D434", "𝐴"),
-            ("nope", ""), ("", ""), (".notdef", ""), ("uniD800", ""), ("alpha_beta_gamma", "αβγ")] {
+            ("nope", ""), ("", ""), (".notdef", ""), ("uniD800", ""), ("parenleftBig", "("), ("H9262", "μ"), ("Asmall", "a"), ("alpha_beta_gamma", "αβγ")] {
             let mut l = Vec::new();
             let g = glyph(n.as_bytes(), 0, n.len(), &mut l);
             assert_eq!(show(g, &l), want, "{n}");
