@@ -22,21 +22,69 @@ fn map(path: &str) -> std::io::Result<&'static [u8]> {
     }
 }
 
+/// `--tables`: every table as tab-separated lines; `--images`: every picture as a file.
+fn parts(path: &str, threads: usize, tables: bool, images: Option<&str>) -> Result<(), String> {
+    use std::io::Write;
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let doc = blitzpdf::layout::layout(&data, threads)?;
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    let mut say = |s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
+    if tables {
+        for (n, t) in blitzpdf::table::all(&doc.pages).iter().enumerate().flat_map(|(n, p)| p.iter().map(move |t| (n, t))) {
+            say(format!("# page {}: {}", n + 1, t.caption))?;
+            for r in t.grid() {
+                say(r.join("\t"))?;
+            }
+            say(String::new())?;
+        }
+    }
+    if let Some(dir) = images {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let pdf = blitzpdf::Doc::open(&data)?;
+        let mut seen = std::collections::HashSet::new();
+        for (n, p) in doc.pages.iter().enumerate() {
+            for x in p.pictures.iter().filter(|x| x.object != 0) {
+                if !seen.insert(x.object) {
+                    continue;
+                }
+                let Some(i) = blitzpdf::image::image(&pdf, x.object) else { continue };
+                let name = format!("page{}-{}.{}", n + 1, x.object, i.ext);
+                std::fs::write(std::path::Path::new(dir).join(&name), &i.data).map_err(|e| e.to_string())?;
+                say(format!("{name}\t{}x{}", i.width, i.height))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let (mut path, mut threads, mut bench) = (None, 0, 0);
+    let (mut tables, mut images) = (false, None);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
+        if x == "--images" {
+            images = a.next();
+            continue;
+        }
         let mut n = || a.next().and_then(|v| v.parse().ok()).unwrap_or(0);
         match x.as_str() {
+            "--tables" => tables = true,
             "-t" => threads = n(),
             "--bench" => bench = n(),
             _ => path = Some(x),
         }
     }
     let Some(path) = path else {
-        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS]");
+        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]");
         std::process::exit(2);
     };
+    if tables || images.is_some() {
+        if let Err(e) = parts(&path, threads, tables, images.as_deref()) {
+            eprintln!("{path}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let run = || -> Result<blitzpdf::Text, String> {
         let data = map(&path).map_err(|e| e.to_string())?;
         Ok(blitzpdf::extract(data, threads)?)

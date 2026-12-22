@@ -12,6 +12,11 @@ One idea runs through everything: **do only what the text needs, and do it while
 | `interp.rs` | Page content -> text | see below |
 | `simd.rs` | The vector kernels, each with a plain fallback and tests | |
 | `lib.rs` | Threads, joining, public API (`extract`, `extract_to`) | heavy pages first; thread count from estimated work |
+| `layout.rs` | Every character with place, size, font, colour; lines, boxes, pictures | a second, plain interpreter: no unsafe, no windows; the text path stays untouched |
+| `nav.rs` | Bookmarks, links, hidden layers, structure tags | |
+| `outline.rs`, `shape.rs` | What a glyph looks like, and so what it is | reads TrueType, CFF and Type 1 outlines; a 127,000-weight network (`data/shape.bin`) names glyphs the file does not name, or names wrongly |
+| `table.rs` | Tables from captions, ruling lines and white strips | |
+| `image.rs` | Pictures as files | own PNG writer |
 | `main.rs` | Command line, memory map | writes the threads' buffers without joining them |
 | `prof.rs` | Timers and a sampling profiler (`--cfg prof`) | needed because `perf` is locked on this machine |
 

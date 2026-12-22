@@ -892,7 +892,7 @@ impl<'d> Reader<'d, '_> {
                 gap,
                 drawn,
                 fake_bold: st.mode == 2,
-                hidden: unseen || tiny || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
+                hidden: unseen || tiny || cropped(&st.clip, x, x2, y, size) || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
                 guessed: false,
                 mcid,
@@ -1057,6 +1057,14 @@ impl<'d> Reader<'d, '_> {
         }
         b.len()
     }
+}
+
+/// Outside the clip region, not just touching its edge: what a cropped figure
+/// does not show, often a whole page of an earlier version.
+fn cropped(c: &[f32; 4], x: f32, x2: f32, y: f32, size: f32) -> bool {
+    let mid = (x + x2) / 2.0;
+    let half = 0.3 * size;
+    mid < c[0] - half || mid > c[2] + half || y < c[1] - 0.1 * size || y - 0.7 * size > c[3] + 0.1 * size
 }
 
 /// Text set with extra room between all letters ("A B S T R A C T") is not a
