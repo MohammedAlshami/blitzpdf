@@ -715,13 +715,37 @@ impl<'a> Doc<'a> {
         g.map_or(0, |g| g.0 as u32)
     }
 
-    fn filter(
+    /// The data of a picture, decoded up to an image codec, if there is one:
+    /// (dictionary, data, name and parameters of that codec).
+    pub(crate) fn picture(&self, num: u32) -> Option<(&[u8], Vec<u8>, Option<(Vec<u8>, Vec<u8>)>)> {
+        if !self.spend(256) {
+            return None;
+        }
+        let b = self.obj(num);
+        let dict = &b[..lex::skip(b, 0)];
+        let raw = self.raw_stream(b, 0, dict)?;
+        if !self.spend(raw.len()) {
+            return None;
+        }
+        let (mut out, mut codec) = (Vec::new(), None);
+        let plain = self.crypt.as_ref().map(|c| c.decrypt(num, self.generation(num), raw));
+        self.filter_to(dict, plain.as_deref().unwrap_or(raw), &mut out, BIG, None, Some(&mut codec))?;
+        self.spend(out.len());
+        Some((dict, out, codec))
+    }
+
+    fn filter(&self, dict: &[u8], raw: &[u8], out: &mut Vec<u8>, max: usize, sink: Option<&mut Sink>) -> Option<()> {
+        self.filter_to(dict, raw, out, max, sink, None)
+    }
+
+    fn filter_to(
         &self,
         dict: &[u8],
         raw: &[u8],
         out: &mut Vec<u8>,
         max: usize,
         sink: Option<&mut Sink>,
+        codec: Option<&mut Option<(Vec<u8>, Vec<u8>)>>,
     ) -> Option<()> {
         let one = |v: Option<&'_ [u8]>| -> Vec<Vec<u8>> {
             let Some(v) = v else { return Vec::new() };
@@ -760,7 +784,11 @@ impl<'a> Doc<'a> {
                 b"ASCII85Decode" | b"A85" => a85(&cur, &mut next),
                 b"RunLengthDecode" | b"RL" => runlength(&cur, &mut next),
                 b"Crypt" => next = cur,
-                _ => return None, // image codecs carry no text
+                name => {
+                    // Image codecs carry no text.
+                    *codec? = Some((name.to_vec(), parm.to_vec()));
+                    break;
+                }
             }
             let pred = int(b"Predictor", 1);
             if pred >= 2 {

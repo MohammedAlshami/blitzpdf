@@ -57,6 +57,8 @@ pub struct Char {
     /// Writing direction in degrees, counterclockwise; 0 is normal text.
     pub angle: i16,
     pub gap: Gap,
+    /// A blank was drawn before it; otherwise a gap is only a move of the pen.
+    pub drawn: bool,
     /// Drawn twice or outlined to look bold.
     pub fake_bold: bool,
     /// Invisible (the text layer of a scan, a hidden layer) or off the page.
@@ -626,7 +628,9 @@ impl<'d> Reader<'d, '_> {
                     if let Some(s) = path.last_mut() {
                         s.points += 1;
                         s.b = [s.b[0].min(to.0), s.b[1].min(to.1), s.b[2].max(to.0), s.b[3].max(to.1)];
-                        let straight = op == b"l" && ((to.0 - pos.0).abs() < 0.3 || (to.1 - pos.1).abs() < 0.3);
+                        // Mitred ends of a border are short slanted steps.
+                        let (dx, dy) = ((to.0 - pos.0).abs(), (to.1 - pos.1).abs());
+                        let straight = op == b"l" && (dx.min(dy) < 0.3 || dx.max(dy) < 1.5);
                         s.kind = match (s.points, straight) {
                             _ if op != b"l" => Kind::Path,
                             (2, _) => Kind::Line,
@@ -867,6 +871,7 @@ impl<'d> Reader<'d, '_> {
             if !tiny {
                 self.pen = Some(end);
             }
+            let drawn = self.blank;
             self.blank &= tiny;
             let mut one = Char {
                 ch: '\u{fffd}',
@@ -878,6 +883,7 @@ impl<'d> Reader<'d, '_> {
                 size,
                 angle,
                 gap,
+                drawn,
                 fake_bold: st.mode == 2,
                 hidden: unseen || tiny || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
@@ -897,6 +903,7 @@ impl<'d> Reader<'d, '_> {
                 one.x1 = one.x0 + step;
                 self.out.chars.push(one);
                 one.gap = Gap::None;
+                one.drawn = false;
             }
         }
         self.pen_by(pen);

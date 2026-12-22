@@ -35,6 +35,34 @@ fn main() {
     let mut o = std::io::BufWriter::new(std::io::stdout());
     let _ = match what {
         "outline" => l.outline.iter().try_for_each(|h| writeln!(o, "{}{}\t{:?}", "  ".repeat(h.level), h.title, h.target)),
+        "tables" => blitzpdf::table::all(&l.pages).iter().enumerate().try_for_each(|(n, p)| {
+            p.iter().try_for_each(|t| {
+                writeln!(o, "## page {} {} rows {} cols {} header {}\t{}", n + 1, t.label, t.rows, t.cols, t.header, t.caption)?;
+                t.grid().iter().try_for_each(|r| writeln!(o, "{}", r.join("\t")))
+            })
+        }),
+        // Writes every picture to the folder given last.
+        "images" => {
+            let dir = std::path::Path::new(a.get(2).map_or(".", |s| s));
+            std::fs::create_dir_all(dir).expect("folder");
+            let doc = blitzpdf::Doc::open(&data).expect("open");
+            let mut seen = std::collections::HashSet::new();
+            l.pages.iter().enumerate().try_for_each(|(n, p)| {
+                p.pictures.iter().filter(|x| x.object != 0).try_for_each(|x| {
+                    if !seen.insert(x.object) {
+                        return Ok(());
+                    }
+                    let name = format!("p{}-{}", n + 1, x.object);
+                    match blitzpdf::image::image(&doc, x.object) {
+                        Some(i) => {
+                            std::fs::write(dir.join(format!("{name}.{}", i.ext)), &i.data)?;
+                            writeln!(o, "{name}.{}\t{}x{}\t{} bytes", i.ext, i.width, i.height, i.data.len())
+                        }
+                        None => writeln!(o, "{name}\tnot readable"),
+                    }
+                })
+            })
+        }
         "roles" => {
             let mut v: Vec<_> = l.roles.iter().collect();
             v.sort();
@@ -44,7 +72,8 @@ fn main() {
             "chars" => p.chars.iter().try_for_each(|c| {
                 let g = match c.gap {
                     Gap::None => '.',
-                    Gap::Space => '_',
+                    Gap::Space if c.drawn => '_',
+                    Gap::Space => '~',
                     Gap::Jump => '|',
                 };
                 writeln!(o, "{n}\t{}\t{:x}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{g}\t{}\t{}\t{:06x}\t{}\t{}", c.ch, c.code, c.x0, c.x1, c.y, c.size, c.angle, c.fake_bold as u8, c.hidden as u8, c.color, c.mcid, l.fonts[c.font as usize].name)
