@@ -63,6 +63,46 @@ fn main() {
                 })
             })
         }
+        "guessed" => {
+            let mut n = std::collections::BTreeMap::new();
+            l.pages.iter().flat_map(|p| &p.chars).filter(|c| c.guessed).for_each(|c| *n.entry((c.font, c.code, c.ch)).or_insert(0) += 1);
+            n.iter().try_for_each(|(k, n)| writeln!(o, "{}\t{:x}\t{}\t{n}", l.fonts[k.0 as usize].name, k.1, k.2))
+        }
+        // Every glyph shown, drawn as text. For checking `outline`.
+        "glyphs" => {
+            use blitzpdf::outline::{picture, Program, SIDE};
+            let doc = blitzpdf::Doc::open(&data).expect("open");
+            let mut seen = std::collections::BTreeMap::new();
+            for c in l.pages.iter().flat_map(|p| &p.chars) {
+                let e = seen.entry((c.font, c.code)).or_insert((c.ch, (c.x1 - c.x0) / c.size.max(0.01), 0));
+                e.2 += 1;
+            }
+            let mut fonts = std::collections::HashMap::new();
+            seen.iter().try_for_each(|(&(f, code), &(ch, w, n))| {
+                let i = &l.fonts[f as usize];
+                let p = fonts.entry(f).or_insert_with(|| if i.object == 0 { None } else { Program::load(&doc, doc.obj(i.object)) });
+                let state = match p.as_ref().map(|p| p.glyph(code)) {
+                    None => "no program",
+                    Some(None) => "no glyph",
+                    Some(Some(g)) if g.is_empty() => "blank",
+                    Some(Some(g)) => {
+                        let px = picture(&g, w).unwrap_or_default();
+                        if a.get(2).is_some_and(|x| x == "draw") && !px.is_empty() {
+                            for r in px[..SIDE * SIDE].chunks(SIDE) {
+                                writeln!(o_err(), "{}", r.iter().map(|&v| if v > 0.6 { '#' } else if v > 0.25 { '+' } else { '.' }).collect::<String>())?;
+                            }
+                        }
+                        if a.get(2).is_some_and(|x| x == "raw") {
+                            let mut v: Vec<String> = px.iter().take(SIDE * SIDE).map(|v| format!("{:02x}", (v * 255.0) as u8)).collect();
+                            v.extend(px.iter().skip(SIDE * SIDE).map(|v| format!(" {v:.4}")));
+                            return writeln!(o, "{ch}\t{code:x}\t{n}\t{}\t{}", i.name, v.concat());
+                        }
+                        "drawn"
+                    }
+                };
+                writeln!(o, "{state}\t{ch}\t{code:x}\t{n}\t{}", i.name)
+            })
+        }
         "roles" => {
             let mut v: Vec<_> = l.roles.iter().collect();
             v.sort();
@@ -84,4 +124,8 @@ fn main() {
             _ => writeln!(o, "page {n}: {}x{} chars {} shapes {} pictures {} links {}", p.width, p.height, p.chars.len(), p.shapes.len(), p.pictures.len(), p.links.len()),
         }),
     };
+}
+
+fn o_err() -> std::io::Stderr {
+    std::io::stderr()
 }

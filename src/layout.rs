@@ -65,6 +65,9 @@ pub struct Char {
     pub hidden: bool,
     /// Fill colour, 0xRRGGBB.
     pub color: u32,
+    /// `ch` was read from the shape of the glyph, against or without the file's
+    /// own word.
+    pub guessed: bool,
     /// Marked-content id: the link to the structure tree. -1 if none.
     pub mcid: i32,
 }
@@ -80,6 +83,8 @@ pub struct FontInfo {
     pub symbolic: bool,
     /// Drawn by little programs (Type 3): the size may mean nothing.
     pub type3: bool,
+    /// Object number of the font dictionary, 0 if it has none.
+    pub object: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -175,6 +180,7 @@ pub fn layout_of(doc: &Doc, threads: usize) -> Result<Layout, &'static str> {
         });
     }
     let fonts = fonts.0.into_inner().unwrap_or_else(|e| e.into_inner()).info;
+    crate::shape::repair(doc, &mut pages, &fonts);
     let (outline, roles) = (nav.outline(), nav.roles());
     Ok(Layout { pages, fonts, outline, roles })
 }
@@ -199,7 +205,7 @@ impl Fonts {
         if let Some(&k) = g.by_object.get(&num).filter(|_| num != 0) {
             return (cell, k, g.info[k as usize].clone());
         }
-        let info = describe(doc, dict);
+        let info = FontInfo { object: num, ..describe(doc, dict) };
         let k = g.info.len().min(u16::MAX as usize) as u16;
         if g.info.len() <= k as usize {
             g.info.push(info.clone());
@@ -245,6 +251,7 @@ fn describe(doc: &Doc, d: &[u8]) -> FontInfo {
         symbolic: flags >> 2 & 1 == 1,
         type3: doc.get(d, b"Subtype").and_then(lex::name) == Some(b"Type3"),
         name,
+        object: 0,
     }
 }
 
@@ -887,6 +894,7 @@ impl<'d> Reader<'d, '_> {
                 fake_bold: st.mode == 2,
                 hidden: unseen || tiny || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
+                guessed: false,
                 mcid,
             };
             let first = text.chars().next().unwrap_or('\u{fffd}');

@@ -244,7 +244,7 @@ fn agl(b: &[u8], s: usize, e: usize) -> Option<u64> {
 
 /// Text of the glyph named `b[s..e]`, following the Adobe naming rules.
 #[inline(always)]
-fn glyph(b: &[u8], s: usize, e: usize, long: &mut Vec<Box<[u8]>>) -> u64 {
+pub(crate) fn glyph(b: &[u8], s: usize, e: usize, long: &mut Vec<Box<[u8]>>) -> u64 {
     if e - s == 1 && b[s].is_ascii_alphabetic() {
         return b[s] as u64 | 1 << 40;
     }
@@ -472,7 +472,7 @@ fn type1_encoding(b: &[u8], t: &mut Table, long: &mut Vec<Box<[u8]>>) {
     }
 }
 
-fn be(b: &[u8], i: usize, n: usize) -> Option<usize> {
+pub(crate) fn be(b: &[u8], i: usize, n: usize) -> Option<usize> {
     Some(b.get(i..i.checked_add(n)?)?.iter().fold(0usize, |a, &c| a << 8 | c as usize))
 }
 
@@ -534,9 +534,9 @@ fn cff_top(b: &[u8]) -> Option<(usize, usize, usize, usize)> {
     }
     Some((tops.3, charset, enc, chars))
 }
-type Index = (usize, usize, usize, usize);
+pub(crate) type Index = (usize, usize, usize, usize);
 /// (count, offset size, offsets, end)
-fn cff_index(b: &[u8], i: usize) -> Option<Index> {
+pub(crate) fn cff_index(b: &[u8], i: usize) -> Option<Index> {
     let n = be(b, i, 2)?;
     if n == 0 {
         return Some((0, 0, 0, i + 2));
@@ -545,7 +545,7 @@ fn cff_index(b: &[u8], i: usize) -> Option<Index> {
     let base = i + 3 + (n + 1) * sz - 1;
     Some((n, sz, i + 3, base + be(b, i + 3 + n * sz, sz)?))
 }
-fn cff_item(b: &[u8], (n, sz, o, _): Index, k: usize) -> Option<&[u8]> {
+pub(crate) fn cff_item(b: &[u8], (n, sz, o, _): Index, k: usize) -> Option<&[u8]> {
     if k >= n {
         return None;
     }
