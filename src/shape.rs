@@ -101,6 +101,22 @@ fn unknown(c: char) -> bool {
     c == '\u{fffd}' || c.is_control() || ('\u{e000}'..='\u{f8ff}').contains(&c)
 }
 
+type Glyph = (u16, char, f32);
+type Fix = ((u16, u16), char);
+
+fn match_all(glyphs: &[Glyph], one: &dyn Fn(&Glyph) -> Option<Fix>) -> Vec<Fix> {
+    if glyphs.len() > 24 {
+        let mut letters: Vec<&Glyph> = glyphs.iter().filter(|g| g.1.is_ascii_graphic()).collect();
+        letters.sort_by_key(|g| g.0);
+        let sample: Vec<&Glyph> = letters.iter().step_by((letters.len() / 8).max(1)).take(8).copied().collect();
+        let wrong = sample.iter().filter(|g| one(g).is_some()).count();
+        if wrong * 2 < sample.len().max(4) {
+            return glyphs.iter().filter(|g| unknown(g.1)).filter_map(one).collect();
+        }
+    }
+    glyphs.iter().filter_map(one).collect()
+}
+
 /// Names the glyphs nobody named, and corrects those that are drawn as
 /// something else than they claim to be.
 pub(crate) fn repair(doc: &Doc, pages: &mut [Page], fonts: &[FontInfo]) {
@@ -117,17 +133,12 @@ pub(crate) fn repair(doc: &Doc, pages: &mut [Page], fonts: &[FontInfo]) {
     for ((f, code), (ch, w)) in used {
         by_font.entry(f).or_default().push((code, ch, w));
     }
-    // Text fonts are fine nearly always. Small fonts with a few signs are
-    // where files go wrong, so only those are checked as a whole.
+    // Small fonts with a few signs are where files go wrong: those are checked
+    // as a whole. Of a text font a sample does, unless that is wrong too: then
+    // the whole font is in cipher.
     let jobs: Vec<(u16, Vec<(u16, char, f32)>)> = by_font
         .into_iter()
-        .filter(|(f, g)| fonts[*f as usize].object != 0 && !fonts[*f as usize].type3 && (g.len() <= 24 || g.iter().any(|g| unknown(g.1))))
-        .map(|(f, mut g)| {
-            if g.len() > 24 {
-                g.retain(|g| unknown(g.1));
-            }
-            (f, g)
-        })
+        .filter(|(f, _)| fonts[*f as usize].object != 0 && !fonts[*f as usize].type3)
         .collect();
     let look = |(f, glyphs): &(u16, Vec<(u16, char, f32)>)| -> Vec<((u16, u16), char)> {
         let Some(p) = Program::load(doc, doc.obj(fonts[*f as usize].object)) else { return Vec::new() };
@@ -154,7 +165,7 @@ pub(crate) fn repair(doc: &Doc, pages: &mut [Page], fonts: &[FontInfo]) {
             };
             new.then_some(((*f, code), seen))
         };
-        let mut out: Vec<((u16, u16), char)> = glyphs.iter().filter_map(one).collect();
+        let mut out = match_all(glyphs, &one);
         // Many fonts keep their glyphs in the order of ASCII. Where most do,
         // that tells 1 from l and O from 0, which the shape does not.
         let shift = |((_, code), ch): &((u16, u16), char)| *ch as i32 - *code as i32;

@@ -927,6 +927,16 @@ impl Font {
             }
         }
         if tu.is_empty() {
+            // The Latin part of Adobe's Asian collections is ASCII in order.
+            let ordering = doc.get(cid, b"CIDSystemInfo").and_then(|i| doc.get(i, b"Ordering")).unwrap_or(b"");
+            if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1"].iter().any(|n| contains(ordering.get(..12.min(ordering.len())).unwrap_or(b""), n)) {
+                for c in 1..=95u32 {
+                    self.set_text(c, pack(&[31 + c as u8]));
+                    if contains(&ordering[..12.min(ordering.len())], b"Japan1") {
+                        self.set_text(230 + c, pack(&[31 + c as u8]));
+                    }
+                }
+            }
             // No text mapping given: glyph id -> character via the font itself.
             let ff = fd.and_then(|x| lex::reference(lex::get(x, b"FontFile2")?, 0));
             if let Some((n, _)) = ff {

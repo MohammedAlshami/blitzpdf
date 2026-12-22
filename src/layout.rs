@@ -853,7 +853,7 @@ impl<'d> Reader<'d, '_> {
                 continue;
             }
             // Too small to be seen: marks for machines.
-            let tiny = size < 0.5;
+            let tiny = size < 1.6;
             // Along and across the line, from where the last character ended.
             let mut end = (x2, y2);
             let gap = match self.pen {
