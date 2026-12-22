@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blitzpdf</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #0a0a0a; --muted: #f5f5f5; --hover: #e8e8e8; --soft: #6b6b6b; --mark: #d4d4d4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0a0a0a; --fg: #fafafa; --muted: #171717; --hover: #262626; --soft: #a1a1a1; --mark: #525252; }
+  }
+  * { box-sizing: border-box; margin: 0; border: 0; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.5 Geist, Inter, ui-sans-serif, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 20px 64px; display: grid; gap: 24px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  h1 { font-size: 20px; font-weight: 600; letter-spacing: -.02em; }
+  [hidden] { display: none !important; }
+  button, input { font: inherit; color: inherit; outline: none; }
+  button { height: 36px; padding: 0 14px; border-radius: 8px; background: var(--muted); font-weight: 500; cursor: pointer; white-space: nowrap; }
+  button:hover, button:focus-visible { background: var(--hover); }
+  button:disabled { opacity: .4; cursor: default; background: var(--muted); }
+  .tabs { display: flex; padding: 4px; border-radius: 10px; background: var(--muted); }
+  .tabs button { height: 28px; padding: 0 12px; border-radius: 7px; background: none; color: var(--soft); }
+  .tabs button:hover, .tabs button:focus-visible { color: var(--fg); }
+  .tabs button:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+  .tabs [aria-pressed=true] { background: var(--bg); color: var(--fg); }
+  #drop { display: grid; place-items: center; align-content: center; gap: 4px; min-height: 170px; padding: 24px; border-radius: 14px; background: var(--muted); text-align: center; cursor: pointer; }
+  #drop:hover, #drop.over, #drop:focus-within { background: var(--hover); }
+  #drop.small { min-height: 72px; }
+  #drop strong { font-weight: 500; overflow-wrap: anywhere; }
+  #file { position: absolute; opacity: 0; pointer-events: none; }
+  #result { display: grid; gap: 24px; }
+  #stats .wide { grid-column: span 2; }
+  .link { height: auto; padding: 0; background: none; text-decoration: underline; text-underline-offset: 3px; color: var(--soft); font-weight: 400; }
+  .link:hover, .link:focus-visible { background: none; color: var(--fg); }
+  #list { max-height: 440px; overflow: auto; border-radius: 14px; background: var(--muted); padding: 0 8px 8px; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
+  th { position: sticky; top: 0; background: var(--muted); padding: 8px 0; text-align: right; font-weight: 400; }
+  th button { background: none; color: var(--soft); padding: 0 12px; font-weight: 500; }
+  th button:hover, th button:focus-visible { background: none; color: var(--fg); }
+  td { padding: 7px 12px; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  td:first-child { max-width: 300px; overflow: hidden; text-overflow: ellipsis; border-radius: 8px 0 0 8px; }
+  td:last-child { border-radius: 0 8px 8px 0; }
+  tbody tr { cursor: pointer; outline: none; }
+  tbody tr:hover td, tbody tr:focus-visible td { background: var(--hover); }
+  tbody tr[aria-selected=true] td { background: var(--fg); color: var(--bg); }
+  h2 { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+  .soft { color: var(--soft); }
+  #stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  #stats div { padding: 16px; border-radius: 12px; background: var(--muted); }
+  #stats b { display: block; font-size: 24px; line-height: 1.3; font-weight: 600; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #find { flex: 1; min-width: 160px; height: 36px; padding: 0 12px; border-radius: 8px; background: var(--muted); }
+  #find:focus { background: var(--hover); }
+  #find::placeholder { color: var(--soft); opacity: 1; }
+  #where { min-width: 96px; text-align: center; font-variant-numeric: tabular-nums; }
+  pre { padding: 24px; border-radius: 14px; background: var(--muted); font: 13px/1.65 "Geist Mono", ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 200px; }
+  mark { background: var(--mark); color: inherit; border-radius: 3px; }
+  @media (max-width: 620px) { main { padding-top: 28px; } #stats { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>blitzpdf</h1>
+    <div class="tabs" role="group" aria-label="Processor cores">
+      <button data-t="0" aria-pressed="true">All cores</button>
+      <button data-t="1" aria-pressed="false">One core</button>
+    </div>
+  </header>
+
+  <label id="drop">
+    <input id="file" type="file" accept="application/pdf,.pdf" multiple>
+    <strong id="name">Drop PDFs or a folder here, or click to choose</strong>
+    <span id="note" class="soft" role="status">Stays on this computer</span>
+  </label>
+
+  <input id="folder" type="file" webkitdirectory hidden>
+  <div class="bar" style="margin-top:-12px">
+    <button id="choose" class="link">Choose a whole folder</button>
+  </div>
+
+  <section id="result" hidden>
+    <div id="stats">
+      <div><b id="ms"></b><span class="soft">to extract</span></div>
+      <div><b id="files"></b><span class="soft" id="filesl"></span></div>
+      <div><b id="pages"></b><span class="soft">pages</span></div>
+      <div><b id="rate"></b><span class="soft">pages per second</span></div>
+      <div class="cmp" hidden><b id="pms"></b><span class="soft" id="pmsl"></span></div>
+      <div class="cmp" hidden><b id="faster"></b><span class="soft" id="fasterl"></span></div>
+      <div class="cmp wide" hidden><b id="same"></b><span class="soft">of the characters match PDFium, on average</span></div>
+    </div>
+    <div class="bar">
+      <button id="again">Run again</button>
+      <button id="compare">Compare with PDFium</button>
+      <span id="cnote" class="soft" role="status"></span>
+    </div>
+    <div id="list" hidden><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div>
+    <h2 id="open" hidden></h2>
+    <div class="bar">
+      <input id="find" type="search" placeholder="Find in this PDF" aria-label="Find in this PDF">
+      <button id="prev" aria-label="Previous page">Back</button>
+      <span id="where" class="soft"></span>
+      <button id="next" aria-label="Next page">Next</button>
+      <button id="copy">Copy text</button>
+      <button id="save">Save .txt</button>
+    </div>
+    <pre id="text" tabindex="-1"></pre>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id), num = n => n.toLocaleString("en-US");
+let docs = [], cur = null, all = "", pages = [], at = 0, hits = null, threads = "0", job = 0, wall = 0, sort = ["name", 1];
+const ms = v => v < 10 ? v.toFixed(2) + " ms" : v < 1000 ? v.toFixed(1) + " ms" : (v / 1000).toFixed(2) + " s";
+const cap = t => t[0].toUpperCase() + t.slice(1);
+
+function pack() {
+  const h = new DataView(new ArrayBuffer(4 + 8 * docs.length));
+  h.setUint32(0, docs.length, true);
+  docs.forEach((d, i) => h.setBigUint64(4 + 8 * i, BigInt(d.file.size), true));
+  return new Blob([h.buffer, ...docs.map(d => d.file)]);
+}
+async function ask(path) {
+  let res;
+  try { res = await fetch(path + "?threads=" + threads, { method: "POST", body: pack() }); }
+  catch { throw new Error("No answer from the server. It may have crashed on one of these files: start it again."); }
+  if (!res.ok) throw new Error(cap(await res.text()));
+  return res;
+}
+
+async function run() {
+  if (!docs.length) return;
+  const me = ++job, many = docs.length > 1;
+  $("name").textContent = many ? num(docs.length) + " PDFs" : docs[0].name;
+  $("note").textContent = "Reading…";
+  let buf;
+  try { buf = new Uint8Array(await (await ask("/batch")).arrayBuffer()); }
+  catch (e) { if (me === job) fail(e.message); return; }
+  if (me !== job) return;
+  const cut = buf.indexOf(10), dec = new TextDecoder(), r = JSON.parse(dec.decode(buf.subarray(0, cut)));
+  let p = cut + 1, total = 0, bad = 0, empty = 0;
+  r.files.forEach((f, i) => {
+    // Texts are only decoded when opened: there may be thousands of pages.
+    Object.assign(docs[i], { ms: f.ms, pages: f.pages, error: f.error, raw: buf.subarray(p, p += f.bytes), pms: undefined, same: undefined });
+    total += f.pages; bad += !!f.error; empty += !f.error && f.bytes < f.pages * 2;
+  });
+  if (!many && docs[0].error) return fail(cap(docs[0].error));
+  wall = r.wall;
+  $("ms").textContent = ms(wall);
+  $("files").textContent = num(docs.length); $("filesl").textContent = many ? "PDFs" : "PDF";
+  $("pages").textContent = num(total);
+  $("rate").textContent = num(Math.round(total / wall * 1000));
+  const size = docs.reduce((a, d) => a + d.file.size, 0) / 1048576;
+  $("note").textContent = size.toFixed(1) + " MB. Drop or click for others" + (bad ? `. ${num(bad)} could not be read` : "") + (empty ? `. ${num(empty)} without text, probably scans` : "");
+  $("drop").className = "small";
+  document.querySelectorAll(".cmp").forEach(x => x.hidden = true);
+  $("cnote").textContent = ""; $("compare").disabled = false;
+  $("result").hidden = false; $("list").hidden = $("open").hidden = !many;
+  table(); open(cur && docs.includes(cur) ? cur : docs[0], true);
+}
+function fail(why) { $("note").textContent = why; $("result").hidden = true; $("drop").className = ""; }
+
+async function compare() {
+  const me = job;
+  $("compare").disabled = true; $("cnote").textContent = "Running PDFium. This takes a while…";
+  let r;
+  try { r = await (await ask("/compare")).json(); }
+  catch (e) { if (me === job) { $("cnote").textContent = e.message; $("compare").disabled = false; } return; }
+  if (me !== job) return;
+  r.files.forEach((f, i) => { docs[i].pms = f.ms; docs[i].same = docs[i].error ? null : f.same; });
+  const s = docs.map(d => d.same).filter(v => v != null), x = r.wall / wall;
+  $("pms").textContent = ms(r.wall);
+  $("pmsl").textContent = r.processes === 1 ? "PDFium, one core" : `PDFium, ${r.processes} processes`;
+  $("faster").textContent = (x >= 1 ? x : 1 / x).toFixed(1) + "×";
+  $("fasterl").textContent = x >= 1 ? "faster than PDFium" : "slower than PDFium";
+  $("same").textContent = s.length ? (s.reduce((a, b) => a + b, 0) / s.length).toFixed(2) + "%" : "–";
+  document.querySelectorAll(".cmp").forEach(x => x.hidden = false);
+  $("cnote").textContent = ""; $("compare").disabled = false;
+  table();
+}
+
+function table() {
+  const cols = [["name", "Name"], ["pages", "Pages"], ["ms", "Time"]];
+  if (docs[0].pms !== undefined) cols.push(["pms", "PDFium"], ["same", "Match"]);
+  $("cols").replaceChildren(...cols.map(([k, t]) => {
+    const th = document.createElement("th"), b = document.createElement("button");
+    th.setAttribute("aria-sort", sort[0] === k ? (sort[1] > 0 ? "ascending" : "descending") : "none");
+    b.textContent = t + (sort[0] === k ? (sort[1] > 0 ? " ↑" : " ↓") : "");
+    b.onclick = () => { sort = [k, sort[0] === k ? -sort[1] : k === "name" || k === "same" ? 1 : -1]; table(); };
+    th.append(b); return th;
+  }));
+  const [k, dir] = sort;
+  const list = [...docs].sort((a, b) => dir * (k === "name" ? a.name.localeCompare(b.name, "en", { numeric: true }) : (a[k] ?? -1) - (b[k] ?? -1)));
+  $("rows").replaceChildren(...list.map(d => {
+    const tr = document.createElement("tr");
+    const cell = t => { const td = document.createElement("td"); td.textContent = t; tr.append(td); return td; };
+    cell(d.name).title = d.name;
+    cell(d.error ? "Failed" : num(d.pages)); cell(ms(d.ms));
+    if (d.pms !== undefined) { cell(ms(d.pms)); cell(d.same == null ? "–" : d.same.toFixed(1) + "%"); }
+    tr.tabIndex = 0; tr.setAttribute("aria-selected", d === cur);
+    tr.onclick = () => open(d);
+    tr.onkeydown = e => { if (e.key === "Enter") open(d); };
+    d.row = tr; return tr;
+  }));
+}
+function open(d, keep) {
+  if (cur !== d || !keep) at = 0;
+  cur?.row?.setAttribute("aria-selected", false);
+  cur = d; d.row?.setAttribute("aria-selected", true);
+  $("open").textContent = d.name;
+  all = d.error ? cap(d.error) : new TextDecoder().decode(d.raw);
+  pages = all.split("\f"); at = Math.min(at, pages.length - 1);
+  search(false);
+}
+
+function search(jump) {
+  const q = $("find").value.trim().toLowerCase();
+  hits = q ? pages.flatMap((p, i) => p.toLowerCase().includes(q) ? [i] : []) : null;
+  if (jump && hits?.length && !hits.includes(at)) at = hits.find(i => i > at) ?? hits[0];
+  show();
+}
+function show() {
+  const q = $("find").value.trim(), page = pages[at] ?? "", out = [];
+  if (q) {
+    // Same length in lower case for nearly all text; if not, show it unmarked.
+    const low = page.toLowerCase(), k = q.toLowerCase();
+    let i = 0, j;
+    if (low.length === page.length)
+      while ((j = low.indexOf(k, i)) >= 0) {
+        const m = document.createElement("mark");
+        m.textContent = page.slice(j, j + k.length);
+        out.push(page.slice(i, j), m);
+        i = j + k.length;
+      }
+    out.push(page.slice(i));
+  } else out.push(page);
+  $("text").replaceChildren(...out);
+  if (!page.trim()) $("text").textContent = "No text on this page";
+  $("where").textContent = hits ? (hits.length ? `Page ${at + 1}, ${num(hits.length)} ${hits.length === 1 ? "page matches" : "pages match"}` : "Not found") : `${num(at + 1)} of ${num(pages.length)}`;
+  const list = hits ?? pages.keys().toArray?.() ?? pages.map((_, i) => i);
+  $("prev").disabled = !list.some(i => i < at);
+  $("next").disabled = !list.some(i => i > at);
+}
+function step(d) {
+  const list = hits ?? pages.map((_, i) => i);
+  const to = d > 0 ? list.find(i => i > at) : list.findLast(i => i < at);
+  if (to !== undefined) { at = to; show(); }
+}
+function pick(list) {
+  const pdfs = [...list].filter(f => /\.pdf$/i.test(f.name) || f.type === "application/pdf");
+  if (!pdfs.length) { if (list.length) { docs = []; job++; $("name").textContent = "No PDFs in there"; fail("Choose files that end in .pdf"); } return; }
+  docs = pdfs.map(f => ({ file: f, name: f.name })); cur = null; $("find").value = "";
+  run();
+}
+$("file").onchange = $("folder").onchange = e => { pick([...e.target.files]); e.target.value = ""; };
+$("choose").onclick = () => $("folder").click();
+async function walk(entry) {
+  if (entry.isFile) return [await new Promise((ok, no) => entry.file(ok, no))];
+  const r = entry.createReader(), out = [];
+  // A folder is handed out in parts, at most 100 entries at a time.
+  for (let part; (part = await new Promise((ok, no) => r.readEntries(ok, no))).length;)
+    for (const e of part) out.push(...await walk(e));
+  return out;
+}
+let depth = 0;
+addEventListener("dragenter", e => { e.preventDefault(); depth++; $("drop").classList.add("over"); });
+addEventListener("dragleave", () => { if (--depth <= 0) { depth = 0; $("drop").classList.remove("over"); } });
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", async e => {
+  e.preventDefault(); depth = 0; $("drop").classList.remove("over");
+  const plain = [...e.dataTransfer.files], entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+  try { pick(entries.length ? (await Promise.all(entries.map(walk))).flat() : plain); } catch { pick(plain); }
+});
+document.querySelectorAll("[data-t]").forEach(b => b.onclick = () => {
+  threads = b.dataset.t;
+  document.querySelectorAll("[data-t]").forEach(x => x.setAttribute("aria-pressed", x === b));
+  run();
+});
+$("find").oninput = () => search(true);
+$("find").onkeydown = e => { if (e.key === "Enter") step(e.shiftKey ? -1 : 1); };
+$("prev").onclick = () => step(-1);
+$("next").onclick = () => step(1);
+$("again").onclick = run;
+$("compare").onclick = compare;
+addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || $("result").hidden) return;
+  if (e.key === "ArrowLeft") step(-1);
+  if (e.key === "ArrowRight") step(1);
+});
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(all.replaceAll("\f", "\n\n")); $("copy").textContent = "Copied"; }
+  catch { $("copy").textContent = "Copy failed"; }
+  setTimeout(() => $("copy").textContent = "Copy text", 1200);
+};
+$("save").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([all.replaceAll("\f", "\n\n")], { type: "text/plain" }));
+  a.download = cur.name.replace(/\.pdf$/i, "") + ".txt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+</script>
+</body>
+</html>

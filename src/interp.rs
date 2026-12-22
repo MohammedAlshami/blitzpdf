@@ -1,0 +1,899 @@
+//! Page content -> text, without a tokenizer in the usual sense.
+//!
+//! * Operands come *before* operators in PDF, so we leap with SIMD to the next
+//!   operator that can affect text and read its operands backwards. Colours,
+//!   paths and names are never even looked at.
+//! * `cm` is only noted down. The matrix is worked out if text shows up before
+//!   the matching `Q` throws it away, which for drawings it never does.
+//! * A string is written to the output the moment it starts, betting that `Tj`
+//!   follows. If something else does, the output is rolled back.
+
+use crate::doc::Doc;
+use crate::font::{Font, LONG};
+use crate::lex;
+use crate::simd::{self, num_back, num_fwd, FRONT};
+use std::sync::{Arc, OnceLock};
+
+/// Readable bytes required after the content (SIMD loads may run over).
+pub const PAD: usize = 64;
+
+type M = [f32; 6];
+
+fn mul(a: &M, b: &M) -> M {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    /// Valid once the `cm`s noted at pending[lo..hi] are applied.
+    ctm: M,
+    lo: u32,
+    hi: u32,
+    /// Null, or a font kept alive by `Scratch::fonts`.
+    font: *const Font,
+    fs: f32,
+    tc: f32,
+    tw: f32,
+    th: f32,
+    tl: f32,
+    rise: f32,
+}
+
+/// The operands of the `cm` at `p`.
+fn matrix_back(b: &[u8], mut p: usize) -> M {
+    let mut m = [0.0; 6];
+    for v in m.iter_mut().rev() {
+        *v = num_back(b, &mut p);
+    }
+    m
+}
+
+/// Name (without slash) ending just before `i`, skipping white space.
+fn name_back(b: &[u8], mut i: usize) -> &[u8] {
+    while i > 0 && b[i - 1] <= 32 {
+        i -= 1;
+    }
+    let e = i;
+    while i > 0 && lex::is_reg(b[i - 1]) {
+        i -= 1;
+    }
+    &b[i..e]
+}
+
+/// Regular characters (neither white space nor delimiter).
+static REG: [bool; 256] = {
+    let mut t = [true; 256];
+    let not = b"\0\t\n\x0c\r ()<>[]{}/%";
+    let mut i = 0;
+    while i < not.len() {
+        t[not[i] as usize] = false;
+        i += 1;
+    }
+    t
+};
+
+/// The name (up to 7 bytes) that ends just before `e`, as an integer; 0 if it
+/// is longer or not there. Loop-free: names are looked up for every `Tf`.
+#[inline(always)]
+fn short_name(b: &[u8], mut e: usize) -> u64 {
+    while e > FRONT && b[e - 1] <= 32 {
+        e -= 1;
+    }
+    let w = u64::from_le_bytes(b[e - 8..e].try_into().unwrap());
+    const L: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let x = w ^ 0x2f2f_2f2f_2f2f_2f2f;
+    let slash = !(((x & L) + L) | x | L); // top bit set exactly where b == '/'
+    let n = slash.leading_zeros() & !7; // bits of name after the last slash
+    if slash == 0 || n == 0 {
+        return 0;
+    }
+    (w >> (64 - n)) | (n as u64) << 56
+}
+
+/// `at` is a `q` outside text. Jumps over it and any groups following it that
+/// cannot produce text: whatever such a group does, its `Q` undoes. Returns
+/// where to go on, and up to where the search has looked.
+fn skip_groups(b: &[u8], at: usize, end: usize) -> (usize, usize) {
+    let (mut i, mut depth, mut safe) = (at, 0u32, at);
+    while i < end {
+        // SAFETY: FRONT <= i < end and PAD bytes follow `end`.
+        let (stop, q, r, c) = unsafe { simd::skim(b.as_ptr().add(i)) };
+        let mut m = stop | q | r | c;
+        while m != 0 {
+            let bit = m & m.wrapping_neg();
+            let p = i + m.trailing_zeros() as usize;
+            m &= m - 1;
+            if p >= end || stop & bit != 0 || depth == 0 && q & bit == 0 {
+                return (safe, p);
+            }
+            if q & bit != 0 {
+                depth += 1;
+            } else if r & bit != 0 {
+                depth -= 1;
+                if depth == 0 {
+                    safe = p + 1;
+                }
+            }
+        }
+        i += 32;
+    }
+    (safe, end)
+}
+
+/// One text operator in progress: write cursor and totals over its glyphs.
+/// Lives in registers; `Interp::out` learns about it through `sync`.
+struct Run {
+    op: *mut u8,
+    w: i32,
+    n: i32,
+    sp: i32,
+}
+
+/// Reusable per-thread buffers.
+#[derive(Default)]
+pub struct Scratch {
+    content: Vec<Vec<u8>>,
+    fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
+    bytes: Vec<u8>,
+}
+
+pub struct Interp<'d, 's> {
+    doc: &'d Doc<'d>,
+    out: &'s mut Vec<u8>,
+    sc: &'s mut Scratch,
+    st: State,
+    tm: M,
+    tlm: M,
+    /// The pen is `adv` past `tm`, in text space. The last `tail` of it is a
+    /// kern after the last glyph.
+    adv: f32,
+    tail: f32,
+    /// Where the previous glyph run ended (device space), and its size. While
+    /// `dirty`, that place is still implied by tm, adv and tail.
+    end: (f32, f32),
+    dirty: bool,
+    size: f32,
+    moved: bool,
+    page_start: usize,
+    /// Content offsets of `cm` operators not applied yet.
+    pending: Vec<u32>,
+    /// Matrices of the first `mats.len()` entries of `pending`: their text
+    /// has already left the window.
+    mats: Vec<M>,
+}
+
+/// Interpreter position within one content stream, kept between windows.
+struct Cur<'d> {
+    res: &'d [u8],
+    depth: usize,
+    i: usize,
+    in_text: bool,
+    stack: Vec<State>,
+    /// The /Font resources, read in one go at the first `Tf`.
+    names: Option<Vec<(&'d [u8], &'d [u8])>>,
+    /// Direct-mapped cache of loaded fonts, keyed by the bytes of the name.
+    quick: [(u64, *const Font); 32],
+}
+
+impl<'d> Cur<'d> {
+    fn new(res: &'d [u8], depth: usize) -> Self {
+        Cur { res, depth, i: FRONT, in_text: false, stack: Vec::new(), names: None, quick: [(0, std::ptr::null()); 32] }
+    }
+}
+
+/// History DEFLATE matches may reach back to.
+const HIST: usize = 32768;
+/// Tokens kept before the cursor: no operator reads more than 6 back.
+const BACK: usize = 8;
+
+/// Start of the `BACK`-th token before `i`, however far away that is.
+fn tokens_back(b: &[u8], mut i: usize) -> usize {
+    for _ in 0..BACK {
+        while i > FRONT && b[i - 1] <= 32 {
+            i -= 1;
+        }
+        while i > FRONT && b[i - 1] > 32 {
+            i -= 1;
+        }
+    }
+    i
+}
+
+impl<'d, 's> Interp<'d, 's> {
+    pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &'s mut Vec<u8>, sc: &'s mut Scratch) {
+        let mut buf = sc.content.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(FRONT, b' ');
+        let start = out.len();
+        let mut it = Interp {
+            doc,
+            page_start: start,
+            out,
+            sc,
+            st: State {
+                ctm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                lo: 0,
+                hi: 0,
+                font: std::ptr::null(),
+                fs: 1.0,
+                tc: 0.0,
+                tw: 0.0,
+                th: 1.0,
+                tl: 0.0,
+                rise: 0.0,
+            },
+            tm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            tlm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            adv: 0.0,
+            tail: 0.0,
+            end: (0.0, 0.0),
+            dirty: false,
+            size: 0.0,
+            moved: true,
+            pending: Vec::new(),
+            mats: Vec::new(),
+        };
+        let mut cur = Cur::new(p.resources, 0);
+        if let Some(c) = lex::get(p.dict, b"Contents") {
+            crate::span!(4);
+            let mut add = |c: &[u8]| {
+                if let Some((n, _)) = lex::reference(c, 0) {
+                    doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| it.slide(&mut cur, b, base)));
+                    buf.push(b' ');
+                }
+            };
+            let direct = doc.resolve(c);
+            if direct.starts_with(b"[") {
+                lex::array(direct).for_each(&mut add);
+            } else {
+                add(c);
+            }
+        }
+        {
+            crate::span!(5);
+            it.run(&mut buf, &mut cur, true);
+        }
+        it.sc.content.push(buf);
+    }
+
+    /// `f` is the value of an entry in a /Font resource dictionary.
+    fn load_font(&mut self, f: &'d [u8]) -> *const Font {
+        let num = lex::reference(f, 0).map_or(0, |r| r.0);
+        let hit = self.sc.fonts.iter().position(|x| x.0 == num && num != 0);
+        let k = hit.unwrap_or_else(|| {
+            let cell = if num != 0 {
+                self.doc.font(num)
+            } else {
+                // Font dictionary written inline: rare, so not shared.
+                Arc::new(OnceLock::from(Font::load(self.doc, f)))
+            };
+            self.sc.fonts.push((num, cell));
+            self.sc.fonts.len() - 1
+        });
+        self.sc.fonts[k].1.get().map_or(std::ptr::null(), |f| f as *const Font)
+    }
+
+    /// Room for everything the content from `i` on can produce: a source byte
+    /// yields at most 5 bytes of text plus a separator, and copies may run 32
+    /// bytes over. `Font::long` texts re-establish this themselves.
+    fn make_room(&mut self, left: usize) {
+        self.out.reserve(left * 6 + 128);
+    }
+
+    /// Applies the noted `cm`s of the current state.
+    #[inline(always)]
+    fn settle(&mut self, b: &[u8]) {
+        if self.st.lo != self.st.hi {
+            self.settle_slow(b);
+        }
+    }
+    #[inline(never)]
+    fn settle_slow(&mut self, b: &[u8]) {
+        self.note_end();
+        for k in self.st.lo..self.st.hi {
+            let m = match self.mats.get(k as usize) {
+                Some(m) => *m,
+                None => matrix_back(b, self.pending[k as usize] as usize),
+            };
+            self.st.ctm = mul(&m, &self.st.ctm);
+        }
+        self.st.lo = self.st.hi;
+    }
+
+    /// The window is full: interpret what is there, keep the undecided tail
+    /// and the history the decoder needs, drop the rest.
+    fn slide(&mut self, cur: &mut Cur<'d>, buf: &mut Vec<u8>, base: usize) -> Option<usize> {
+        self.run(buf, cur, false);
+        let end = buf.len();
+        let from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
+        // Worth it only if much goes; else a huge token is under way: grow.
+        if from < FRONT + end / 4 {
+            return None;
+        }
+        for k in self.mats.len()..self.pending.len() {
+            self.mats.push(matrix_back(buf, self.pending[k] as usize));
+        }
+        buf.copy_within(from..end, FRONT);
+        buf.truncate(FRONT + end - from);
+        cur.i -= from - FRONT;
+        Some(FRONT + base.saturating_sub(from))
+    }
+
+    /// Interprets `buf` from `cur` on. Unless this is the `last` window, stops
+    /// before the first token that could run past its end.
+    fn run(&mut self, buf: &mut Vec<u8>, cur: &mut Cur<'d>, last: bool) {
+        let end = buf.len();
+        buf.resize(end + PAD, 0);
+        if last {
+            self.scan::<true>(buf, end, cur);
+        } else {
+            self.scan::<false>(buf, end, cur);
+        }
+        buf.truncate(end);
+    }
+
+    fn scan<const LAST: bool>(&mut self, b: &[u8], end: usize, cur: &mut Cur<'d>) {
+        if end > u32::MAX as usize {
+            return;
+        }
+        let (res, depth) = (cur.res, cur.depth);
+        let mut stack = std::mem::take(&mut cur.stack);
+        let mut names = cur.names.take();
+        let quick = &mut cur.quick;
+        let mut no_skip = 0; // `q` before this offset is known to hold text
+        let (mut in_text, mut i) = (cur.in_text, cur.i);
+        self.make_room(end - i.min(end));
+        // Whatever ends at or after `safe` might continue in the next window.
+        let safe = if LAST { usize::MAX } else { end.saturating_sub(8) };
+        while i < end {
+            // SAFETY: FRONT <= i < end, and PAD bytes follow `end`.
+            let m = unsafe { simd::hits(b.as_ptr().add(i)) };
+            if m == 0 {
+                i += 32;
+                continue;
+            }
+            i += m.trailing_zeros() as usize;
+            if i >= end {
+                break;
+            }
+            let c = b[i];
+            if !LAST && i >= safe {
+                break;
+            }
+            if !(c.is_ascii_alphabetic() || c == b'\'' || c == b'"') {
+                let from = i;
+                let undo = if LAST { None } else { Some((self.checkpoint(), self.st, self.tm, self.tlm)) };
+                match c {
+                    b'<' if b[i + 1] == b'<' => i += 2, // keep scanning inside
+                    b'(' | b'<' if in_text => {
+                        i = self.bet_string(b, i, end);
+                    }
+                    b'[' if in_text => i = self.bet_array(b, i, end),
+                    b'(' => i = lex::skip_string(&b[..end], i),
+                    b'<' => i = lex::skip(&b[..end], i).max(i + 1),
+                    b'%' => {
+                        while i < end && b[i] != 10 && b[i] != 13 {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+                if !LAST && i >= safe {
+                    if let Some((u, st, tm, tlm)) = undo {
+                        self.rollback(u);
+                        (self.st, self.tm, self.tlm) = (st, tm, tlm);
+                    }
+                    i = from;
+                    break;
+                }
+                continue;
+            }
+            let at = i;
+            let mut op = c as u32;
+            i += 1;
+            if REG[b[i] as usize] {
+                op = op << 8 | b[i] as u32;
+                i += 1;
+                if REG[b[i] as usize] {
+                    while REG[b[i] as usize] {
+                        i += 1;
+                    }
+                    continue; // no operator we need has three letters
+                }
+            }
+            if !LAST && i >= safe {
+                i = at;
+                break;
+            }
+            const fn o(s: &[u8]) -> u32 {
+                if s.len() == 1 { s[0] as u32 } else { (s[0] as u32) << 8 | s[1] as u32 }
+            }
+            const Q: u32 = o(b"q");
+            const QQ: u32 = o(b"Q");
+            const CM: u32 = o(b"cm");
+            const TD: u32 = o(b"Td");
+            const TDD: u32 = o(b"TD");
+            const TM: u32 = o(b"Tm");
+            const TF: u32 = o(b"Tf");
+            const TC: u32 = o(b"Tc");
+            const TW: u32 = o(b"Tw");
+            const TZ: u32 = o(b"Tz");
+            const TL: u32 = o(b"TL");
+            const TS: u32 = o(b"Ts");
+            const TSTAR: u32 = o(b"T*");
+            const BT: u32 = o(b"BT");
+            const ET: u32 = o(b"ET");
+            const DO: u32 = o(b"Do");
+            const BI: u32 = o(b"BI");
+            let mut p = at;
+            match op {
+                Q => {
+                    if !in_text && at >= no_skip {
+                        let (to, seen) = skip_groups(b, at, end.min(safe));
+                        no_skip = seen;
+                        if to > at {
+                            i = to;
+                            continue;
+                        }
+                    }
+                    if stack.len() < 4096 {
+                        stack.push(self.st);
+                    }
+                }
+                QQ => {
+                    if let Some(s) = stack.pop() {
+                        self.note_end();
+                        self.st = s;
+                    }
+                }
+                CM => {
+                    self.pending.truncate(self.st.hi as usize);
+                    self.mats.truncate(self.st.hi as usize);
+                    self.pending.push(at as u32);
+                    self.st.hi += 1;
+                }
+                TD | TDD => {
+                    let y = num_back(b, &mut p);
+                    let x = num_back(b, &mut p);
+                    if op == TDD {
+                        self.st.tl = -y;
+                    }
+                    self.next_line(x, y);
+                }
+                TSTAR => self.next_line(0.0, -self.st.tl),
+                TM => {
+                    let mut m = [0.0; 6];
+                    for v in m.iter_mut().rev() {
+                        *v = num_back(b, &mut p);
+                    }
+                    self.place(m);
+                }
+                TF => {
+                    self.st.fs = num_back(b, &mut p);
+                    let q = short_name(b, p);
+                    let slot = &mut quick[(q.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize];
+                    if q != 0 && slot.0 == q {
+                        self.st.font = slot.1;
+                        continue;
+                    }
+                    let n = name_back(b, p);
+                    let names = names.get_or_insert_with(|| {
+                        self.doc.get(res, b"Font").map_or(Vec::new(), |d| lex::dict(d).collect())
+                    });
+                    let f = names.iter().find(|x| x.0 == n).map(|x| x.1);
+                    self.st.font = f.map_or(std::ptr::null(), |f| self.load_font(f));
+                    *slot = (q, self.st.font);
+                }
+                TC => self.st.tc = num_back(b, &mut p),
+                TW => self.st.tw = num_back(b, &mut p),
+                TZ => self.st.th = num_back(b, &mut p) * 0.01,
+                TL => self.st.tl = num_back(b, &mut p),
+                TS => self.st.rise = num_back(b, &mut p),
+                BT => {
+                    in_text = true;
+                    self.place([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                }
+                ET => in_text = false,
+                DO if depth < 12 => {
+                    self.settle(b);
+                    self.form(res, name_back(b, at), depth);
+                    self.make_room(end - i);
+                }
+                BI => {
+                    // Inline image: binary data up to a free-standing EI.
+                    let mut k = lex::find(&b[..end], b"ID", i).map_or(end, |k| k + 3);
+                    loop {
+                        match lex::find(&b[..end], b"EI", k) {
+                            Some(e) if lex::is_ws(b[e - 1]) && !lex::is_reg(b[e + 2]) => {
+                                i = e + 2;
+                                break;
+                            }
+                            Some(e) => k = e + 1,
+                            None => {
+                                i = end;
+                                break;
+                            }
+                        }
+                    }
+                    if !LAST && i >= safe {
+                        i = at;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Blank stretches are crossed in steps of 32, perhaps past the end.
+        (cur.stack, cur.names, cur.in_text, cur.i) = (stack, names, in_text, i.min(safe));
+    }
+
+    fn form(&mut self, res: &'d [u8], name: &[u8], depth: usize) {
+        self.note_end();
+        let doc = self.doc;
+        let Some(x) = doc.get(res, b"XObject").and_then(|x| lex::get(x, name)) else { return };
+        let Some((n, _)) = lex::reference(x, 0) else { return };
+        let d = doc.obj(n);
+        if lex::get(d, b"Subtype").and_then(lex::name) != Some(b"Form") {
+            return;
+        }
+        let mut buf = self.sc.content.pop().unwrap_or_default();
+        buf.clear();
+        buf.resize(FRONT, b' ');
+        let (st, tm, tlm, adv) = (self.st, self.tm, self.tlm, self.adv);
+        let pending = std::mem::take(&mut self.pending);
+        let mats = std::mem::take(&mut self.mats);
+        (self.st.lo, self.st.hi) = (0, 0);
+        if let Some(m) = doc.get(d, b"Matrix") {
+            let v: Vec<f32> = lex::array(m).filter_map(lex::num).collect();
+            if let Ok(m) = <M>::try_from(v) {
+                self.st.ctm = mul(&m, &self.st.ctm);
+            }
+        }
+        let mut cur = Cur::new(doc.get(d, b"Resources").unwrap_or(res), depth + 1);
+        doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| self.slide(&mut cur, b, base)));
+        self.run(&mut buf, &mut cur, true);
+        self.note_end();
+        (self.st, self.tm, self.tlm, self.adv) = (st, tm, tlm, adv);
+        self.pending = pending;
+        self.mats = mats;
+        self.moved = true;
+        self.sc.content.push(buf);
+    }
+
+    #[inline(always)]
+    fn next_line(&mut self, x: f32, y: f32) {
+        let mut t = self.tlm;
+        t[4] += x * t[0] + y * t[2];
+        t[5] += x * t[1] + y * t[3];
+        self.place(t);
+    }
+
+    /// Starts a new line (or a new matrix) at `m`.
+    #[inline(always)]
+    fn place(&mut self, m: M) {
+        self.note_end();
+        self.tm = m;
+        self.tlm = m;
+        self.adv = 0.0;
+        self.moved = true;
+    }
+
+    /// Device position `a` along the text line.
+    #[inline(always)]
+    fn device(&self, a: f32) -> (f32, f32) {
+        let (t, c) = (&self.tm, &self.st.ctm);
+        let (x, y) = (t[4] + a * t[0], t[5] + a * t[1]);
+        (x * c[0] + y * c[2] + c[4], x * c[1] + y * c[3] + c[5])
+    }
+
+    /// Pins down where the last run ended; needed before anything it is
+    /// implied by changes.
+    #[inline(always)]
+    fn note_end(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.end = self.device(self.adv - self.tail);
+        }
+    }
+
+    #[inline(always)]
+    fn begin(&mut self) -> Run {
+        let len = self.out.len();
+        // SAFETY: one past the initialised part is in bounds of the allocation.
+        Run { op: unsafe { self.out.as_mut_ptr().add(len) }, w: 0, n: 0, sp: 0 }
+    }
+    #[inline(always)]
+    fn sync(&mut self, r: &Run) {
+        let len = r.op as usize - self.out.as_ptr() as usize;
+        debug_assert!(len <= self.out.capacity());
+        // SAFETY: `op` came from this buffer and only moves over written bytes.
+        unsafe { self.out.set_len(len) };
+    }
+
+    /// Compares where this run starts with where the last one ended.
+    #[inline(always)]
+    fn separate(&mut self) {
+        self.moved = false;
+        let (t, c) = (&self.tm, &self.st.ctm);
+        let (ux, uy) = (t[0] * c[0] + t[1] * c[2], t[0] * c[1] + t[1] * c[3]);
+        let len = (ux * ux + uy * uy).sqrt().max(1e-9);
+        let size = len * self.st.fs.abs();
+        let r = size.max(self.size);
+        self.size = size;
+        if self.out.len() == self.page_start {
+            return;
+        }
+        let (x, y) = self.device(self.adv);
+        let (dx, dy) = (x - self.end.0, y - self.end.1);
+        let along = (dx * ux + dy * uy) / len;
+        let across = (dy * ux - dx * uy).abs() / len;
+        let last = self.out[self.out.len() - 1];
+        if across > 0.6 * r || along < -r {
+            if last != b'\n' {
+                self.out.push(b'\n');
+            }
+        } else if along > 0.16 * r && last != b' ' && last != b'\n' {
+            self.out.push(b' ');
+        }
+    }
+
+    /// Writes the glyphs of the string at `i`, returns the index past it.
+    #[inline(always)]
+    fn glyphs(&mut self, f: &Font, b: &[u8], mut i: usize, end: usize, r: &mut Run) -> usize {
+        if f.wide || b[i] == b'<' {
+            return self.glyphs_wide(f, b, i, end, r);
+        }
+        i += 1;
+        let mut depth = 0;
+        while i < end {
+            // SAFETY: `make_room` left space for 6 bytes per remaining source
+            // byte plus 128, so the 32-byte copy fits; `b` has PAD bytes
+            // after `end`. Only bytes in the class count as written, and
+            // those are ASCII.
+            unsafe {
+                debug_assert!(self.room(r) >= (end - i) * 6 + 32);
+                let src = b.as_ptr().add(i);
+                let (k, sp) = simd::copy_class(src, r.op, &f.plain);
+                r.op = r.op.add(k);
+                r.w += simd::width_sum(src, k, &f.w);
+                r.n += k as i32;
+                r.sp += sp;
+                i += k;
+                if k == 32 {
+                    continue;
+                }
+            }
+            let mut c = b[i];
+            i += 1;
+            match c {
+                b')' if depth == 0 => return i,
+                b')' => depth -= 1,
+                b'(' => depth += 1,
+                b'\\' => {
+                    let (v, j) = lex::escape(&b[..end], i);
+                    i = j;
+                    match v {
+                        Some(v) => c = v,
+                        None => continue,
+                    }
+                }
+                _ => {}
+            }
+            self.emit(f, f.one[c as usize], end - i.min(end), r);
+            r.sp += (c == 32) as i32;
+        }
+        end
+    }
+
+    #[inline(never)]
+    fn glyphs_wide(&mut self, f: &Font, b: &[u8], mut i: usize, end: usize, r: &mut Run) -> usize {
+        let mut s = std::mem::take(&mut self.sc.bytes);
+        s.clear();
+        if b[i] == b'<' {
+            let e = lex::skip(&b[..end], i).max(i + 1);
+            lex::hex(&b[i + 1..e], &mut s);
+            i = e;
+        } else {
+            i = lex::unescape(&b[..end], i, &mut s);
+        }
+        let left = end - i.min(end);
+        self.sync(r);
+        self.make_room(left + s.len());
+        r.op = self.begin().op;
+        for c in s.chunks(1 + f.wide as usize) {
+            let e = match *c {
+                [h, l] => f.two[f.hi[h as usize] as usize][l as usize],
+                [c] if !f.wide => {
+                    r.sp += (c == 32) as i32;
+                    f.one[c as usize]
+                }
+                _ => break,
+            };
+            self.emit(f, e, left + s.len(), r);
+        }
+        self.sc.bytes = s;
+        i
+    }
+
+    fn room(&self, r: &Run) -> usize {
+        self.out.as_ptr() as usize + self.out.capacity() - r.op as usize
+    }
+
+    /// Appends one packed glyph.
+    #[inline(always)]
+    fn emit(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
+        let l = (e >> 40 & 255) as usize;
+        r.w += (e as i64 >> 48) as i32;
+        r.n += 1;
+        if l == LONG as usize {
+            self.emit_long(f, e, left, r);
+        } else {
+            debug_assert!(self.room(r) >= 8);
+            // SAFETY: `make_room` keeps at least 128 spare bytes; `l <= 5`.
+            unsafe {
+                (r.op as *mut u64).write_unaligned(e.to_le());
+                r.op = r.op.add(l);
+            }
+        }
+    }
+    #[cold]
+    fn emit_long(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
+        self.sync(r);
+        self.out.extend_from_slice(f.text(self.doc, e));
+        self.make_room(left);
+        r.op = self.begin().op;
+    }
+
+    /// Ends a text operator: `kern` (1/1000 em) is the sum of its TJ numbers,
+    /// `gap` the part of it after the last glyph.
+    #[inline(always)]
+    fn advance(&mut self, r: &Run, kern: f32, gap: f32) {
+        self.sync(r);
+        let s = &self.st;
+        let em = 0.001 * s.fs;
+        self.adv += ((r.w as f32 + kern) * em + r.n as f32 * s.tc + r.sp as f32 * s.tw) * s.th;
+        self.tail = gap * em * s.th;
+        self.dirty = true;
+    }
+
+    /// The current font, detached from `self`.
+    #[inline(always)]
+    fn cur_font(&self) -> Option<&'s Font> {
+        // SAFETY: `Scratch::fonts` holds an Arc to every font handed out, is
+        // only ever appended to, and outlives this interpreter ('s).
+        unsafe { self.st.font.as_ref() }
+    }
+
+    /// String met inside BT..ET: show it now, check the operator afterwards.
+    fn bet_string(&mut self, b: &[u8], i: usize, end: usize) -> usize {
+        let Some(f) = self.cur_font() else { return lex::skip(&b[..end], i).max(i + 1) };
+        self.settle(b);
+        let undo = self.checkpoint();
+        if self.moved {
+            self.note_end();
+            self.separate();
+        }
+        let mut r = self.begin();
+        let j = self.glyphs(f, b, i, end, &mut r);
+        self.advance(&r, 0.0, 0.0);
+        let k = if b[j] == b'T' { j } else { lex::ws(&b[..end], j) };
+        if b[k] == b'T' && b[k + 1] == b'j' {
+            return k + 2;
+        }
+        self.rollback(undo);
+        if k >= end {
+            return end; // the operator may be in the next window
+        }
+        if b[k] == b'\'' || b[k] == b'"' {
+            if b[k] == b'"' {
+                let mut p = i;
+                self.st.tc = num_back(b, &mut p);
+                self.st.tw = num_back(b, &mut p);
+            }
+            self.next_line(0.0, -self.st.tl);
+            self.separate();
+            let mut r = self.begin();
+            self.glyphs(f, b, i, end, &mut r);
+            self.advance(&r, 0.0, 0.0);
+            return k + 1;
+        }
+        j
+    }
+
+    /// `[ (text) kern (text) ... ] TJ`
+    fn bet_array(&mut self, b: &[u8], start: usize, end: usize) -> usize {
+        let Some(f) = self.cur_font() else { return lex::skip(&b[..end], start).max(start + 1) };
+        self.settle(b);
+        let undo = self.checkpoint();
+        let mut r = self.begin();
+        let (mut kern, mut gap) = (0f32, 0f32);
+        let mut i = start + 1;
+while i < end {
+            match b[i] {
+                b'(' | b'<' => {
+                    if self.moved {
+                        self.note_end();
+                        // A leading kern shifts where the run really starts.
+                        self.adv += kern * 0.001 * self.st.fs * self.st.th;
+                        kern = 0.0;
+                        self.sync(&r);
+                        self.separate();
+                        r.op = self.begin().op;
+                    } else if r.op as usize > self.out.as_ptr() as usize {
+                        // SAFETY: there is a written byte before `op`, and
+                        // `make_room` leaves space for one more.
+                        unsafe {
+                            let last = *r.op.sub(1);
+                            *r.op = b' ';
+                            r.op = r.op.add((gap > f.space && last != b' ' && last != b'\n') as usize);
+                        }
+                    }
+                    gap = 0.0;
+                    i = self.glyphs(f, b, i, end, &mut r);
+                }
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                    let k = num_fwd(b, &mut i);
+                    gap -= k;
+                    kern -= k;
+                }
+                b']' => {
+                    i += 1;
+                    break;
+                }
+                b'%' => {
+                    while i < end && b[i] != 10 && b[i] != 13 {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if self.moved {
+            self.note_end(); // nothing shown: only the pen moves
+            self.advance(&r, kern, gap);
+            self.dirty = false;
+        } else {
+            self.advance(&r, kern, gap);
+        }
+        // A trailing kern may be a word space: let the next run decide.
+        self.moved |= gap != 0.0;
+        let k = if b[i] == b'T' { i } else { lex::ws(&b[..end], i) };
+        if b[k] == b'T' && b[k + 1] == b'J' {
+            return k + 2;
+        }
+        self.rollback(undo);
+        // Only blanks left: the operator may be in the next window.
+        if k >= end { end } else { i }
+    }
+
+    #[inline(always)]
+    fn checkpoint(&self) -> Undo {
+        Undo {
+            len: self.out.len(),
+            pen: (self.adv, self.tail, self.end, self.dirty),
+            size: self.size,
+            moved: self.moved,
+        }
+    }
+    /// The bet was lost: forget the text just written.
+    #[cold]
+    fn rollback(&mut self, u: Undo) {
+        self.out.truncate(u.len);
+        (self.adv, self.tail, self.end, self.dirty) = u.pen;
+        (self.size, self.moved) = (u.size, u.moved);
+    }
+}
+
+struct Undo {
+    len: usize,
+    pen: (f32, f32, (f32, f32), bool),
+    size: f32,
+    moved: bool,
+}

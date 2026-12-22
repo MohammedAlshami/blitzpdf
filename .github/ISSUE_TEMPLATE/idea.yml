@@ -1,0 +1,9 @@
+name: Idea
+description: A feature or a way to make it faster
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: The idea
+      description: What would it do, and who needs it? For speed ideas, please check docs/EXPERIMENTS.md first.
+    validations: { required: true }

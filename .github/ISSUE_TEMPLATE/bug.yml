@@ -1,0 +1,23 @@
+name: Wrong text, crash or slow file
+description: Something goes wrong with a PDF
+labels: [bug]
+body:
+  - type: dropdown
+    attributes:
+      label: What happens?
+      options: [Text is missing, Text is wrong or in the wrong order, Spaces are wrong, Crash, Hang or very slow, Something else]
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: Details
+      description: What you got, what you expected, and the page number.
+    validations: { required: true }
+  - type: textarea
+    attributes:
+      label: The PDF
+      description: A link, an attachment, or a script that makes it. Do not post private documents.
+  - type: input
+    attributes:
+      label: Version and system
+      placeholder: commit, operating system, CPU
+    validations: { required: true }

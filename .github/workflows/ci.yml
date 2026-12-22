@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Unit tests (AVX2)
+        run: cargo test --release
+      - name: Unit tests (any x86-64, debug checks on)
+        run: cargo test --target-dir target/plain
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64
+      - name: Build with tiny windows
+        run: cargo build --target-dir target/tiny
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3 --cfg tiny
+      - name: Generated PDFs, window edges and threads
+        run: |
+          mkdir -p tmp && cargo build --release
+          python3 race/windows.py target/release/blitzpdf target/tiny/debug/blitzpdf 40 tmp
+          python3 race/lost.py target/release/blitzpdf 25 tmp
