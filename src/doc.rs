@@ -249,6 +249,13 @@ impl<'a> Doc<'a> {
         self.broken.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+    pub(crate) fn is_repaired(&self) -> bool {
+        self.repaired
+    }
+
     /// Index entry of object `n`, 0 if there is none.
     #[inline]
     fn entry(&self, n: usize) -> u64 {
@@ -637,10 +644,8 @@ impl<'a> Doc<'a> {
                 Some((n, body)) if n == num => &self.data[body..],
                 _ => {
                     // A wrong offset casts doubt on the rows nobody looked
-                    // at, too. (Without a lazy index nobody reads the flag.)
-                    if self.lazy.is_some() {
-                        self.broken.store(true, Ordering::Relaxed);
-                    }
+                    // at, too.
+                    self.broken.store(true, Ordering::Relaxed);
                     NULL
                 }
             };

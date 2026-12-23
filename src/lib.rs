@@ -79,10 +79,21 @@ fn job(data: &[u8], threads: usize, join: bool) -> Result<Done, &'static str> {
             leaves = doc.pages_as_leaves();
             d = run(&doc, &leaves, threads, join);
         }
+        drop(leaves);
         if doc.is_broken() {
-            drop(leaves);
-            doc = Doc::load(data, false)?;
-            continue;
+            if doc.is_lazy() {
+                doc = Doc::load(data, false)?;
+                continue;
+            }
+            // Wrong even when read with care: scan the file, but keep what
+            // there is if that finds fewer pages.
+            if !doc.is_repaired() && doc.repair().is_ok() {
+                let leaves = doc.pages_as_leaves();
+                let r = run(&doc, &leaves, threads, join);
+                if r.pages >= d.pages {
+                    d = r;
+                }
+            }
         }
         if d.bad {
             return Err("internal error: bad UTF-8");
@@ -95,7 +106,6 @@ fn job(data: &[u8], threads: usize, join: bool) -> Result<Done, &'static str> {
             }
             return Ok(d);
         }
-        drop(leaves);
         doc.repair()?;
     }
 }
