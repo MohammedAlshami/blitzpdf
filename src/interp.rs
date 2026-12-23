@@ -245,6 +245,14 @@ pub struct Scratch {
     bytes: Vec<u8>,
 }
 
+impl Scratch {
+    /// Must be called before use with another document: fonts are known by
+    /// their object number, which means nothing there.
+    pub fn next_doc(&mut self) {
+        self.fonts.clear();
+    }
+}
+
 pub struct Interp<'d, 's> {
     doc: &'d Doc<'d>,
     out: &'s mut Vec<u8>,

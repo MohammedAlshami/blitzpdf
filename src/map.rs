@@ -11,12 +11,30 @@ use std::path::Path;
 
 extern "C" {
     fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(a: *mut u8, n: usize) -> i32;
 }
 
+/// Ends with its owner: a batch may have thousands of files.
 pub struct Map {
-    /// Never unmapped, so that it may outlive this struct.
-    pub data: &'static [u8],
+    data: &'static [u8],
     file: File,
+}
+
+impl std::ops::Deref for Map {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        if !self.data.is_empty() {
+            // SAFETY: made by `open`, and the slice is only lent out through
+            // `deref`, for no longer than this value lives.
+            unsafe { munmap(self.data.as_ptr() as *mut u8, self.data.len()) };
+        }
+    }
 }
 
 impl Map {
@@ -29,7 +47,7 @@ impl Map {
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         missing::catch();
-        // SAFETY: fresh private read-only mapping that is never unmapped.
+        // SAFETY: fresh private read-only mapping; only `drop` ends it.
         let data = unsafe {
             let p = mmap(std::ptr::null_mut(), n, 1, 2, file.as_raw_fd(), 0);
             if p as isize == -1 {
@@ -127,7 +145,7 @@ mod tests {
         std::fs::write(&path, vec![7u8; 3 << 16]).unwrap();
         let m = super::Map::open(&path).unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(1 << 16).unwrap();
-        assert_eq!(m.data[(2 << 16) + 17], 0);
+        assert_eq!(m[(2 << 16) + 17], 0);
         assert!(m.whole().is_err());
         assert!(super::Map::open(&path).unwrap().whole().is_ok());
         std::fs::remove_dir_all(&dir).unwrap();

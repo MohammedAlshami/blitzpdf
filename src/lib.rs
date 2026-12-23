@@ -2,6 +2,7 @@
 #[macro_use]
 #[doc(hidden)]
 pub mod prof;
+mod batch;
 mod crypt;
 mod doc;
 mod font;
@@ -17,6 +18,7 @@ mod simd;
 pub mod table;
 mod tables;
 
+pub use batch::{extract_many, Extracted};
 pub use doc::Doc;
 use doc::{Leaf, Node};
 use std::io::{IoSlice, Write};
@@ -31,7 +33,7 @@ pub struct Text {
 
 /// `threads == 0` picks a count from the size of the job.
 pub fn extract(data: &[u8], threads: usize) -> Result<Text, &'static str> {
-    let mut d = job(data, threads, true)?;
+    let mut d = job(data, |doc, leaves| run(doc, leaves, threads, true))?;
     let mut bytes = match d.joined.take() {
         Some(b) => b,
         None => d.bufs.pop().unwrap_or_default().bytes, // a single buffer, in order
@@ -46,27 +48,17 @@ pub fn extract(data: &[u8], threads: usize) -> Result<Text, &'static str> {
 /// Writes the text straight from the buffers of the threads that made it, so
 /// that it is never copied together. Returns the number of pages.
 pub fn extract_to(data: &[u8], threads: usize, out: &mut dyn Write) -> Result<usize, Box<dyn std::error::Error>> {
-    let d = job(data, threads, false)?;
-    let mut s: Vec<IoSlice> = d.order.iter().map(|p| IoSlice::new(&d.bufs[p.buf].bytes[p.start..p.end])).collect();
-    // The last page has no form feed behind it.
-    if let Some((p, l)) = d.order.iter().zip(&mut s).rev().find(|(p, _)| p.end > p.start) {
-        *l = IoSlice::new(&d.bufs[p.buf].bytes[p.start..p.end - 1]);
-    }
-    let mut s = &mut s[..];
-    IoSlice::advance_slices(&mut s, 0); // drops empty ones in front
-    while !s.is_empty() {
-        match out.write_vectored(s) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
-            Ok(n) => IoSlice::advance_slices(&mut s, n),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let pages = d.pages;
-    Ok(pages)
+    let d = job(data, |doc, leaves| run(doc, leaves, threads, false))?;
+    d.write(out)?;
+    Ok(d.pages)
 }
 
-fn job(data: &[u8], threads: usize, join: bool) -> Result<Done, &'static str> {
+/// Opens the file, has `run` extract the leaves, and tries again more carefully
+/// if they turn out not to be what the file claimed.
+fn job(
+    data: &[u8],
+    mut run: impl for<'d> FnMut(&'d Doc<'d>, &'d [Leaf<'d>]) -> Done,
+) -> Result<Done, &'static str> {
     let prof = std::env::var_os("BLITZ_PROF").is_some();
     let t0 = std::time::Instant::now();
     let mut doc = Doc::load(data, true)?;
@@ -74,10 +66,10 @@ fn job(data: &[u8], threads: usize, join: bool) -> Result<Done, &'static str> {
     loop {
         let mut leaves = doc.leaves();
         let t2 = t0.elapsed();
-        let mut d = run(&doc, &leaves, threads, join);
+        let mut d = run(&doc, &leaves);
         if d.lied {
             leaves = doc.pages_as_leaves();
-            d = run(&doc, &leaves, threads, join);
+            d = run(&doc, &leaves);
         }
         drop(leaves);
         if doc.is_broken() {
@@ -89,7 +81,7 @@ fn job(data: &[u8], threads: usize, join: bool) -> Result<Done, &'static str> {
             // there is if that finds fewer pages.
             if !doc.is_repaired() && doc.repair().is_ok() {
                 let leaves = doc.pages_as_leaves();
-                let r = run(&doc, &leaves, threads, join);
+                let r = run(&doc, &leaves);
                 if r.pages >= d.pages {
                     d = r;
                 }
@@ -135,6 +127,27 @@ struct Done {
     pages: usize,
     lied: bool,
     bad: bool,
+}
+
+impl Done {
+    fn write(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        let mut s: Vec<IoSlice> = self.order.iter().map(|p| IoSlice::new(&self.bufs[p.buf].bytes[p.start..p.end])).collect();
+        // The last page has no form feed behind it.
+        if let Some((p, l)) = self.order.iter().zip(&mut s).rev().find(|(p, _)| p.end > p.start) {
+            *l = IoSlice::new(&self.bufs[p.buf].bytes[p.start..p.end - 1]);
+        }
+        let mut s = &mut s[..];
+        IoSlice::advance_slices(&mut s, 0); // drops empty ones in front
+        while !s.is_empty() {
+            match out.write_vectored(s) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => IoSlice::advance_slices(&mut s, n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Up to this many leaves are all weighed before any thread is started.
@@ -347,14 +360,20 @@ fn run<'d>(doc: &'d Doc<'d>, leaves: &'d [Leaf<'d>], threads: usize, join: bool)
     let n = leaves.len();
     let mut order = Vec::new();
     let mut want = threads;
-    // Worth it from about a quarter of a millisecond per thread, and hardware
-    // siblings (the second half of the cores) only for really long jobs.
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let auto = |ns: usize| (ns / 250_000 + 1).min(if ns < 10_000_000 { cores.div_ceil(2) } else { cores });
+    // Each thread costs about 0.1 ms, mostly for memory it touches first, so
+    // work / n + n * 0.1 ms is least at the root of work / 0.1 ms. Hardware
+    // siblings (the second half of the cores) are only for really long jobs.
+    // Asking for the number of cores reads several files (control groups), so
+    // that is left until there is work for more than one.
+    let cores = std::cell::LazyCell::new(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let auto = |ns: usize| match ((ns / 25_000).isqrt() + 1) / 2 {
+        0 | 1 => 1,
+        k => k.min(if ns < 10_000_000 { cores.div_ceil(2) } else { *cores }),
+    };
     if threads == 0 {
         want = auto(n * 60_000);
     }
-    if n <= FEW && threads != 1 && cores > 1 {
+    if n <= FEW && threads != 1 {
         let mut w: Vec<(usize, u32)> = leaves.iter().zip(0..).map(|(l, k)| (doc.weigh(*l), k)).collect();
         if threads == 0 {
             let sum: usize = w.iter().map(|x| x.0).sum();
