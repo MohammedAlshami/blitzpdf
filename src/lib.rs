@@ -337,14 +337,20 @@ fn run<'d>(doc: &'d Doc<'d>, leaves: &'d [Leaf<'d>], threads: usize, join: bool)
     let n = leaves.len();
     let mut order = Vec::new();
     let mut want = threads;
-    // Worth it from about a quarter of a millisecond per thread, and hardware
-    // siblings (the second half of the cores) only for really long jobs.
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let auto = |ns: usize| (ns / 250_000 + 1).min(if ns < 10_000_000 { cores.div_ceil(2) } else { cores });
+    // Each thread costs about 0.1 ms, mostly for memory it touches first, so
+    // work / n + n * 0.1 ms is least at the root of work / 0.1 ms. Hardware
+    // siblings (the second half of the cores) are only for really long jobs.
+    // Asking for the number of cores reads several files (control groups), so
+    // that is left until there is work for more than one.
+    let cores = std::cell::LazyCell::new(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let auto = |ns: usize| match ((ns / 25_000).isqrt() + 1) / 2 {
+        0 | 1 => 1,
+        k => k.min(if ns < 10_000_000 { cores.div_ceil(2) } else { *cores }),
+    };
     if threads == 0 {
         want = auto(n * 60_000);
     }
-    if n <= FEW && threads != 1 && cores > 1 {
+    if n <= FEW && threads != 1 {
         let mut w: Vec<(usize, u32)> = leaves.iter().zip(0..).map(|(l, k)| (doc.weigh(*l), k)).collect();
         if threads == 0 {
             let sum: usize = w.iter().map(|x| x.0).sum();
