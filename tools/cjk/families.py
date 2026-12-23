@@ -1,9 +1,9 @@
 """families.py BLITZ : one small PDF per predefined CMap, real text encoded with Python's codecs, so the expected
 output is known; the same files through PDFium and MuPDF. Prints what each gets wrong."""
-import sys,subprocess,unicodedata
+import os,sys,subprocess,unicodedata
 import pypdfium2,pymupdf
 pymupdf.TOOLS.mupdf_display_errors(False)
-B=sys.argv[1]; P="target/cjk/f.pdf"
+B=sys.argv[1]; P="target/cjk/f.pdf"; os.makedirs("target/cjk",exist_ok=True)
 SC="简体中文测试,ABC 123。汉字编码"; TC="繁體中文測試,ABC 123。漢字編碼"; JA="日本語の文字コード、ABC 123。カタカナ漢字"; KO="한국어 문자 코드, ABC 123. 대한민국"
 u16,u8,u32="utf-16-be","utf-8","utf-32-be"
 hw="ｱｲｳ半角"

@@ -246,6 +246,8 @@ pub struct Scratch {
     content: Vec<Vec<u8>>,
     fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
     bytes: Vec<u8>,
+    /// Right-to-left text has been met: pages need `Interp::back`.
+    right: bool,
 }
 
 impl Scratch {
@@ -253,6 +255,7 @@ impl Scratch {
     /// their object number, which means nothing there.
     pub fn next_doc(&mut self) {
         self.fonts.clear();
+        self.right = false;
     }
 }
 
@@ -295,6 +298,8 @@ pub struct Interp<'d, 's> {
     /// Matrices of the first `mats.len()` entries of `pending`: their text
     /// has already left the window.
     mats: Vec<M>,
+    /// Keep `back` and `trail`: see `page`.
+    track: bool,
     /// Jumps to the left, and where they came from.
     back: Vec<rtl::Back>,
     trail: rtl::Trail,
@@ -411,7 +416,22 @@ fn tokens_back(b: &[u8], mut i: usize) -> usize {
 }
 
 impl<'d, 's> Interp<'d, 's> {
-    pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &'s mut Vec<u8>, sc: &'s mut Scratch) {
+    /// Appends the text of page `p` to `out`.
+    ///
+    /// Right-to-left text is put in order with notes on how the pen moved.
+    /// Few files need them and they cost 1%, so they are taken only from the
+    /// first page with such text on; that page is read again.
+    pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &mut Vec<u8>, sc: &mut Scratch) {
+        let start = out.len();
+        Interp::read(doc, p, out, sc);
+        if !sc.right && rtl::any_right(&out[start..]) {
+            sc.right = true;
+            out.truncate(start);
+            Interp::read(doc, p, out, sc);
+        }
+    }
+
+    fn read(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &'s mut Vec<u8>, sc: &'s mut Scratch) {
         let mut buf = sc.content.pop().unwrap_or_default();
         buf.clear();
         buf.resize(FRONT, b' ');
@@ -419,6 +439,7 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            track: sc.right,
             active: Vec::new(),
             page_res: p.resources,
             stand_in: std::ptr::null(),
@@ -481,7 +502,9 @@ impl<'d, 's> Interp<'d, 's> {
             it.run(&mut buf, &mut cur, true);
         }
         it.sc.content.push(buf);
-        it.reading_order();
+        if it.track {
+            it.reading_order();
+        }
     }
 
     /// The entry `name` of a resource category such as /Font.
@@ -1082,8 +1105,10 @@ impl<'d, 's> Interp<'d, 's> {
         if !over {
             self.at = (x, y);
         }
-        self.trail_before = self.trail;
-        self.separated = self.separated.wrapping_add(1);
+        if self.track {
+            self.trail_before = self.trail;
+            self.separated = self.separated.wrapping_add(1);
+        }
         if self.out.len() == self.page_start {
             self.trail = rtl::Trail { piece: (x, y), run: (x, y), open: false };
             self.run_at = self.page_start;
@@ -1096,15 +1121,17 @@ impl<'d, 's> Interp<'d, 's> {
         let along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
         let across = (dy * ux - dx * uy).abs() / len;
         let last = self.out[self.out.len() - 1];
-        let left = along < -0.16 * r && across <= 0.6 * r;
-        if left {
-            self.went_back((ux / (len * r), uy / (len * r)));
+        if self.track {
+            let left = along < -0.16 * r && across <= 0.6 * r;
+            if left {
+                self.went_back((ux / (len * r), uy / (len * r)));
+            }
+            if left || across > 0.6 * r {
+                self.trail.piece = (x, y);
+                self.trail.open = left;
+            }
+            self.trail.run = (x, y);
         }
-        if left || across > 0.6 * r {
-            self.trail.piece = (x, y);
-            self.trail.open = left;
-        }
-        self.trail.run = (x, y);
         if across > 0.6 * r || along < -r {
             if last != b'\n' {
                 self.out.push(b'\n');
