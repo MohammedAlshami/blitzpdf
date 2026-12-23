@@ -15,6 +15,9 @@ use crate::simd::{self, num_back, num_fwd, FRONT};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+pub mod rtl;
+mod wide;
+
 /// Readable bytes required after the content (SIMD loads may run over).
 pub const PAD: usize = 64;
 
@@ -243,6 +246,8 @@ pub struct Scratch {
     content: Vec<Vec<u8>>,
     fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
     bytes: Vec<u8>,
+    /// Right-to-left text has been met: pages need `Interp::back`.
+    right: bool,
 }
 
 impl Scratch {
@@ -250,6 +255,7 @@ impl Scratch {
     /// their object number, which means nothing there.
     pub fn next_doc(&mut self) {
         self.fonts.clear();
+        self.right = false;
     }
 }
 
@@ -268,9 +274,16 @@ pub struct Interp<'d, 's> {
     /// `dirty`, that place is still implied by tm, adv and tail.
     end: (f32, f32),
     dirty: bool,
+    /// The pen moves along y: `adv` is measured there.
+    vert: bool,
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Device box outside which text is not seen: the page, narrowed by the
+    /// forms being shown.
+    clip: [f32; 4],
+    /// The last run started inside `clip`.
+    seen: bool,
     /// Object numbers of the forms being shown: none is shown inside itself.
     active: Vec<u32>,
     /// Resources of the page, asked for what a form's own do not have.
@@ -285,6 +298,15 @@ pub struct Interp<'d, 's> {
     /// Matrices of the first `mats.len()` entries of `pending`: their text
     /// has already left the window.
     mats: Vec<M>,
+    /// Keep `back` and `trail`: see `page`.
+    track: bool,
+    /// Jumps to the left, and where they came from.
+    back: Vec<rtl::Back>,
+    trail: rtl::Trail,
+    /// What `trail` was before the last `separate`, and how often that ran:
+    /// it does so at most once between a checkpoint and its rollback.
+    trail_before: rtl::Trail,
+    separated: u32,
     /// Resource categories (fonts, XObjects) met on this page.
     found: Vec<Found<'d>>,
     /// How much text longer than five bytes per glyph this page may still
@@ -394,7 +416,22 @@ fn tokens_back(b: &[u8], mut i: usize) -> usize {
 }
 
 impl<'d, 's> Interp<'d, 's> {
-    pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &'s mut Vec<u8>, sc: &'s mut Scratch) {
+    /// Appends the text of page `p` to `out`.
+    ///
+    /// Right-to-left text is put in order with notes on how the pen moved.
+    /// Few files need them and they cost 1%, so they are taken only from the
+    /// first page with such text on; that page is read again.
+    pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &mut Vec<u8>, sc: &mut Scratch) {
+        let start = out.len();
+        Interp::read(doc, p, out, sc);
+        if !sc.right && rtl::any_right(&out[start..]) {
+            sc.right = true;
+            out.truncate(start);
+            Interp::read(doc, p, out, sc);
+        }
+    }
+
+    fn read(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &'s mut Vec<u8>, sc: &'s mut Scratch) {
         let mut buf = sc.content.pop().unwrap_or_default();
         buf.clear();
         buf.resize(FRONT, b' ');
@@ -402,6 +439,7 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            track: sc.right,
             active: Vec::new(),
             page_res: p.resources,
             stand_in: std::ptr::null(),
@@ -427,15 +465,23 @@ impl<'d, 's> Interp<'d, 's> {
             tail: 0.0,
             end: (0.0, 0.0),
             dirty: false,
+            vert: false,
             size: 0.0,
             moved: true,
+            clip: [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
+            seen: true,
             pending: Vec::new(),
             mats: Vec::new(),
+            back: Vec::new(),
+            trail: Default::default(),
+            trail_before: Default::default(),
+            separated: 0,
             found: Vec::new(),
             long_left: 1 << 24,
             actual: None,
         };
         let mut cur = Cur::new(p.resources, 0);
+        it.clip_to_page(p.dict);
         if let Some(c) = lex::get(p.dict, b"Contents") {
             crate::span!(4);
             let mut add = |c: &[u8]| {
@@ -456,6 +502,9 @@ impl<'d, 's> Interp<'d, 's> {
             it.run(&mut buf, &mut cur, true);
         }
         it.sc.content.push(buf);
+        if it.track {
+            it.reading_order();
+        }
     }
 
     /// The entry `name` of a resource category such as /Font.
@@ -860,6 +909,17 @@ impl<'d, 's> Interp<'d, 's> {
         let from = from.min(self.out.len());
         let seg = &self.out[from..];
         let shown = |b: &&u8| !matches!(**b, b' ' | b'\n');
+        // A blank glyph that stands for a soft hyphen is no blank.
+        if text == "\u{ad}" && seg.iter().all(|b| !shown(&b)) {
+            let mut at = from;
+            for i in from..self.out.len() {
+                if self.out[i] != b' ' {
+                    self.out[at] = self.out[i];
+                    at += 1;
+                }
+            }
+            return self.out.truncate(at);
+        }
         // Nothing visible (or nothing to say): what is there is good enough.
         let Some(lead) = seg.iter().position(|b| shown(&b)) else { return };
         if text.is_empty() || seg.iter().filter(shown).eq(text.as_bytes().iter().filter(shown)) {
@@ -889,7 +949,7 @@ impl<'d, 's> Interp<'d, 's> {
         let mut buf = self.sc.content.pop().unwrap_or_default();
         buf.clear();
         buf.resize(FRONT, b' ');
-        let (st, tm, tlm, adv) = (self.st, self.tm, self.tlm, self.adv);
+        let (st, tm, tlm, adv, vert) = (self.st, self.tm, self.tlm, self.adv, self.vert);
         let pending = std::mem::take(&mut self.pending);
         let mats = std::mem::take(&mut self.mats);
         let actual = self.actual.take();
@@ -900,18 +960,79 @@ impl<'d, 's> Interp<'d, 's> {
                 self.st.ctm = mul(&m, &self.st.ctm);
             }
         }
+        let clip = self.clip;
+        if let Some(b) = doc.get(d, b"BBox") {
+            self.clip_to(b);
+        }
         let mut cur = Cur::new(doc.get(d, b"Resources").unwrap_or(res), depth + 1);
         self.active.push(n);
         doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| self.slide(&mut cur, b, base)));
         self.run(&mut buf, &mut cur, true);
         self.active.pop();
         self.note_end();
-        (self.st, self.tm, self.tlm, self.adv) = (st, tm, tlm, adv);
+        (self.st, self.tm, self.tlm, self.adv, self.vert) = (st, tm, tlm, adv, vert);
         self.pending = pending;
         self.mats = mats;
         self.actual = actual;
+        self.clip = clip;
         self.moved = true;
         self.sc.content.push(buf);
+    }
+
+    /// Text beyond the page's edges is not seen.
+    fn clip_to_page(&mut self, page: &[u8]) {
+        let doc = self.doc;
+        let boxed = |k: &[u8]| crate::layout::inherited(doc, page, k).and_then(|v| crate::layout::rect(doc, v));
+        let Some(media) = boxed(b"MediaBox") else { return };
+        self.narrow(media);
+        if let Some(crop) = boxed(b"CropBox") {
+            self.narrow(crop);
+        }
+    }
+
+    /// Narrows the clip to the box `b` of a form, as it lies on the page.
+    fn clip_to(&mut self, b: &[u8]) {
+        let Some([x0, y0, x1, y1]) = crate::layout::rect(self.doc, self.doc.resolve(b)) else { return };
+        let c = &self.st.ctm;
+        let mut new = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for (x, y) in [(x0, y0), (x0, y1), (x1, y0), (x1, y1)] {
+            let (x, y) = (x * c[0] + y * c[2] + c[4], x * c[1] + y * c[3] + c[5]);
+            new = [new[0].min(x), new[1].min(y), new[2].max(x), new[3].max(y)];
+        }
+        self.narrow(new);
+    }
+
+    fn narrow(&mut self, b: [f32; 4]) {
+        // A flat box is a mistake of the writer, not a wish to see nothing.
+        if b[2] - b[0] > 1.0 && b[3] - b[1] > 1.0 {
+            let o = self.clip;
+            self.clip = [b[0].max(o[0]), b[1].max(o[1]), b[2].min(o[2]), b[3].min(o[3])];
+        }
+    }
+
+    /// Is this place inside the clip? Asked where a run starts, since that is
+    /// known anyway; only runs that start outside need a closer look (`unsee`).
+    #[inline(always)]
+    fn inside(&self, (x, y): (f32, f32)) -> bool {
+        let c = &self.clip;
+        (x >= c[0]) & (x <= c[2]) & (y >= c[1]) & (y <= c[3])
+    }
+
+    /// Takes back the run just shown, from `adv` on, if it lies wholly outside
+    /// the clip. The pen stays where it went.
+    #[cold]
+    fn unsee(&mut self, adv: f32, u: Undo) -> bool {
+        let c = self.clip;
+        let ((x0, y0), (x1, y1), m) = (self.device(adv), self.device(self.adv), self.size);
+        if x0.max(x1) + m >= c[0] && x0.min(x1) - m <= c[2] && y0.max(y1) + m >= c[1] && y0.min(y1) - m <= c[3] {
+            return false;
+        }
+        let pen = (self.adv, self.tail);
+        self.rollback(u);
+        self.note_end(); // where the text that is seen ends
+        (self.adv, self.tail) = pen;
+        self.moved = true;
+        true
     }
 
     #[inline(always)]
@@ -936,7 +1057,7 @@ impl<'d, 's> Interp<'d, 's> {
     #[inline(always)]
     fn device(&self, a: f32) -> (f32, f32) {
         let (t, c) = (&self.tm, &self.st.ctm);
-        let (x, y) = (t[4] + a * t[0], t[5] + a * t[1]);
+        let (x, y) = if self.vert { (t[4] + a * t[2], t[5] + a * t[3]) } else { (t[4] + a * t[0], t[5] + a * t[1]) };
         (x * c[0] + y * c[2] + c[4], x * c[1] + y * c[3] + c[5])
     }
 
@@ -970,25 +1091,47 @@ impl<'d, 's> Interp<'d, 's> {
     fn separate(&mut self) -> Option<usize> {
         self.moved = false;
         let (t, c) = (&self.tm, &self.st.ctm);
-        let (ux, uy) = (t[0] * c[0] + t[1] * c[2], t[0] * c[1] + t[1] * c[3]);
+        // The direction of reading: vertical lines go down.
+        let (tx, ty) = if self.vert { (-t[2], -t[3]) } else { (t[0], t[1]) };
+        let (ux, uy) = (tx * c[0] + ty * c[2], tx * c[1] + ty * c[3]);
         let len = (ux * ux + uy * uy).sqrt().max(1e-9);
         let size = len * self.st.fs.abs();
         let r = size.max(self.size);
         self.size = size;
         let (x, y) = self.device(self.adv);
+        self.seen = self.inside((x, y));
         let over = (x - self.at.0).abs() + (y - self.at.1).abs() < 0.1 * r;
         let last_run = over.then_some(self.run_at);
         if !over {
             self.at = (x, y);
         }
+        if self.track {
+            self.trail_before = self.trail;
+            self.separated = self.separated.wrapping_add(1);
+        }
         if self.out.len() == self.page_start {
+            self.trail = rtl::Trail { piece: (x, y), run: (x, y), open: false };
             self.run_at = self.page_start;
             return None;
+        }
+        if self.trail.open {
+            self.close();
         }
         let (dx, dy) = (x - self.end.0, y - self.end.1);
         let along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
         let across = (dy * ux - dx * uy).abs() / len;
         let last = self.out[self.out.len() - 1];
+        if self.track {
+            let left = along < -0.16 * r && across <= 0.6 * r;
+            if left {
+                self.went_back((ux / (len * r), uy / (len * r)));
+            }
+            if left || across > 0.6 * r {
+                self.trail.piece = (x, y);
+                self.trail.open = left;
+            }
+            self.trail.run = (x, y);
+        }
         if across > 0.6 * r || along < -r {
             if last != b'\n' {
                 self.out.push(b'\n');
@@ -1017,10 +1160,17 @@ impl<'d, 's> Interp<'d, 's> {
 
     /// Writes the glyphs of the string at `i`, returns the index past it.
     #[inline(always)]
-    fn glyphs(&mut self, f: &Font, b: &[u8], mut i: usize, end: usize, r: &mut Run) -> usize {
-        if f.wide || b[i] == b'<' {
+    fn glyphs(&mut self, f: &Font, b: &[u8], i: usize, end: usize, r: &mut Run) -> usize {
+        if f.wide || f.codes.is_some() || b[i] == b'<' {
             return self.glyphs_wide(f, b, i, end, r);
         }
+        self.glyphs_simple(f, b, i, end, r)
+    }
+
+    /// `(...)` of a simple font, whose bytes are their own ASCII more often
+    /// than not.
+    #[inline(always)]
+    fn glyphs_simple(&mut self, f: &Font, b: &[u8], mut i: usize, end: usize, r: &mut Run) -> usize {
         i += 1;
         let mut depth = 0;
         while i < end {
@@ -1061,36 +1211,6 @@ impl<'d, 's> Interp<'d, 's> {
             r.sp += (c == 32) as i32;
         }
         end
-    }
-
-    #[inline(never)]
-    fn glyphs_wide(&mut self, f: &Font, b: &[u8], mut i: usize, end: usize, r: &mut Run) -> usize {
-        let mut s = std::mem::take(&mut self.sc.bytes);
-        s.clear();
-        if b[i] == b'<' {
-            let e = lex::skip(&b[..end], i).max(i + 1);
-            lex::hex(&b[i + 1..e], &mut s);
-            i = e;
-        } else {
-            i = lex::unescape(&b[..end], i, &mut s);
-        }
-        let left = end - i.min(end);
-        self.sync(r);
-        self.make_room(left + s.len());
-        r.op = self.begin().op;
-        for c in s.chunks(1 + f.wide as usize) {
-            let e = match *c {
-                [h, l] => f.two[f.hi[h as usize] as usize][l as usize],
-                [c] if !f.wide => {
-                    r.sp += (c == 32) as i32;
-                    f.one[c as usize]
-                }
-                _ => break,
-            };
-            self.emit(f, e, left + s.len(), r);
-        }
-        self.sc.bytes = s;
-        i
     }
 
     /// `glyphs` for text where the character spacing is as wide as a blank
@@ -1143,10 +1263,12 @@ impl<'d, 's> Interp<'d, 's> {
     #[cold]
     fn emit_long(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
         self.sync(r);
-        let t = f.text(self.doc, e);
-        if let Some(n) = self.long_left.checked_sub(t.len()) {
+        let at = self.out.len();
+        f.text(self.doc, e, self.out);
+        if let Some(n) = self.long_left.checked_sub(self.out.len() - at) {
             self.long_left = n;
-            self.out.extend_from_slice(t);
+        } else {
+            self.out.truncate(at);
         }
         self.make_room(left);
         r.op = self.begin().op;
@@ -1159,8 +1281,9 @@ impl<'d, 's> Interp<'d, 's> {
         self.sync(r);
         let s = &self.st;
         let em = 0.001 * s.fs;
-        self.adv += ((r.w as f32 + kern) * em + r.n as f32 * s.tc + r.sp as f32 * s.tw) * s.th;
-        self.tail = gap * em * s.th;
+        let th = if self.vert { 1.0 } else { s.th };
+        self.adv += ((r.w as f32 + kern) * em + r.n as f32 * s.tc + r.sp as f32 * s.tw) * th;
+        self.tail = gap * em * th;
         self.dirty = true;
     }
 
@@ -1176,19 +1299,27 @@ impl<'d, 's> Interp<'d, 's> {
     fn bet_string(&mut self, b: &[u8], i: usize, end: usize) -> usize {
         let Some(f) = self.cur_font() else { return lex::skip(&b[..end], i).max(i + 1) };
         self.settle(b);
+        if f.vert != self.vert {
+            self.turn();
+        }
         let undo = self.checkpoint();
         let mut over = None;
         if self.moved {
             self.note_end();
             over = self.separate();
+        } else {
+            self.seen = self.inside(self.device(self.adv));
         }
         let mut r = self.begin();
         let j = self.glyphs(f, b, i, end, &mut r);
         self.advance(&r, 0.0, 0.0);
         let k = if b[j] == b'T' { j } else { lex::ws(&b[..end], j) };
         if b[k] == b'T' && b[k + 1] == b'j' {
-            if let Some(last) = over {
-                self.drop_copy(last, undo.len);
+            let len = undo.len;
+            if self.seen || !self.unsee(undo.pen.0, undo) {
+                if let Some(last) = over {
+                    self.drop_copy(last, len);
+                }
             }
             return k + 2;
         }
@@ -1203,10 +1334,14 @@ impl<'d, 's> Interp<'d, 's> {
                 self.st.tw = num_back(b, &mut p);
             }
             self.next_line(0.0, -self.st.tl);
+            let undo = self.checkpoint();
             self.separate();
             let mut r = self.begin();
             self.glyphs(f, b, i, end, &mut r);
             self.advance(&r, 0.0, 0.0);
+            if !self.seen {
+                self.unsee(0.0, undo);
+            }
             return k + 1;
         }
         j
@@ -1216,7 +1351,14 @@ impl<'d, 's> Interp<'d, 's> {
     fn bet_array(&mut self, b: &[u8], start: usize, end: usize) -> usize {
         let Some(f) = self.cur_font() else { return lex::skip(&b[..end], start).max(start + 1) };
         self.settle(b);
+        if f.vert != self.vert {
+            self.turn();
+        }
+        let down = if f.vert { -1.0 } else { 1.0 };
         let undo = self.checkpoint();
+        if !self.moved {
+            self.seen = self.inside(self.device(self.adv));
+        }
         let mut r = self.begin();
         let (mut kern, mut gap) = (0f32, 0f32);
         // Character spacing widens every gap; tightly set lines need it counted.
@@ -1236,7 +1378,7 @@ while i < end {
                     if self.moved {
                         self.note_end();
                         // A leading kern shifts where the run really starts.
-                        self.adv += kern * 0.001 * self.st.fs * self.st.th;
+                        self.adv += kern * 0.001 * self.st.fs * if self.vert { 1.0 } else { self.st.th };
                         kern = 0.0;
                         self.sync(&r);
                         over = self.separate();
@@ -1247,7 +1389,7 @@ while i < end {
                         unsafe {
                             let last = *r.op.sub(1);
                             *r.op = b' ';
-                            r.op = r.op.add((gap > space && last != b' ' && last != b'\n') as usize);
+                            r.op = r.op.add((gap * down > space && last != b' ' && last != b'\n') as usize);
                         }
                     }
                     gap = 0.0;
@@ -1285,8 +1427,11 @@ while i < end {
         self.moved |= gap != 0.0;
         let k = if b[i] == b'T' { i } else { lex::ws(&b[..end], i) };
         if b[k] == b'T' && b[k + 1] == b'J' {
-            if let Some(last) = over {
-                self.drop_copy(last, undo.len);
+            let len = undo.len;
+            if self.seen || !self.unsee(undo.pen.0, undo) {
+                if let Some(last) = over {
+                    self.drop_copy(last, len);
+                }
             }
             return k + 2;
         }
@@ -1299,7 +1444,8 @@ while i < end {
     fn checkpoint(&self) -> Undo {
         Undo {
             len: self.out.len(),
-            pen: (self.adv, self.tail, self.end, self.dirty),
+            pen: (self.adv, self.tail, self.end, self.dirty, self.vert),
+            separated: self.separated,
             size: self.size,
             moved: self.moved,
             run: (self.at, self.run_at),
@@ -1309,15 +1455,23 @@ while i < end {
     #[cold]
     fn rollback(&mut self, u: Undo) {
         self.out.truncate(u.len);
-        (self.adv, self.tail, self.end, self.dirty) = u.pen;
+        (self.adv, self.tail, self.end, self.dirty, self.vert) = u.pen;
         (self.size, self.moved) = (u.size, u.moved);
         (self.at, self.run_at) = u.run;
+        if self.separated != u.separated {
+            self.separated = u.separated;
+            self.trail = self.trail_before;
+            while self.back.last().is_some_and(|b| b.pos >= u.len) {
+                self.back.pop();
+            }
+        }
     }
 }
 
 struct Undo {
     len: usize,
-    pen: (f32, f32, (f32, f32), bool),
+    pen: (f32, f32, (f32, f32), bool, bool),
+    separated: u32,
     size: f32,
     moved: bool,
     run: ((f32, f32), usize),

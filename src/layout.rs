@@ -237,7 +237,7 @@ fn describe(doc: &Doc, d: &[u8]) -> FontInfo {
 }
 
 /// The attribute of a page, or of the nearest node above that has it.
-fn inherited<'d>(doc: &'d Doc<'d>, mut d: &'d [u8], key: &[u8]) -> Option<&'d [u8]> {
+pub(crate) fn inherited<'d>(doc: &'d Doc<'d>, mut d: &'d [u8], key: &[u8]) -> Option<&'d [u8]> {
     for _ in 0..32 {
         if let Some(v) = doc.get(d, key).filter(|v| !v.starts_with(b"null")) {
             return Some(v);
@@ -811,7 +811,13 @@ impl<'d> Reader<'d, '_> {
             let w = (g as i64 >> 48) as f32 * 0.001 * st.fs * st.th;
             let n = g >> 40 & 255;
             let packed = g.to_le_bytes();
-            let text = if n == LONG { f.text(doc, g) } else { &packed[..n as usize] };
+            let mut long = Vec::new();
+            let text: &[u8] = if n == LONG {
+                f.text(doc, g, &mut long);
+                &long
+            } else {
+                &packed[..n as usize]
+            };
             let text = std::str::from_utf8(text).unwrap_or("\u{fffd}");
             let text = match text {
                 "\u{fb00}" => "ff",

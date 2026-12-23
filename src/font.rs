@@ -8,24 +8,28 @@
 //! Sources are read from the strongest to the weakest (ToUnicode, Differences,
 //! base encoding), so the font program is not opened if nothing is left to ask.
 
+use crate::cmaps::{self, CMap};
 use crate::doc::Doc;
+use crate::interp::rtl::glyph_text;
 use crate::lex;
 use crate::tables::*;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub const LONG: u64 = 255;
 /// The part of a packed glyph that is not the width.
-const TEXT: u64 = (1 << 48) - 1;
+pub const TEXT: u64 = (1 << 48) - 1;
 /// With this, codes that only the font program could explain are looked up when
 /// one is really shown, which spares most programs of fonts with /Differences
 /// or ToUnicode. Needs `Interp::emit` to ask `Font::text` for `LONG` glyphs
 /// instead of indexing `Font::long`; false is correct with either.
 const LAZY: bool = true;
-/// Marks, in the low 32 bits of a `LONG` glyph, such a code.
-const LATE: u64 = 1 << 31;
+/// Marks, in the low 32 bits of a `LONG` glyph, such a code. In a composite
+/// font whoever shows the glyph has to add the CID.
+pub const LATE: u64 = 1 << 31;
 /// No source has named this code yet.
-const UNSET: u64 = !0;
+pub const UNSET: u64 = !0;
 type Table = [u64; 256];
 
 pub struct Font {
@@ -33,15 +37,58 @@ pub struct Font {
     /// Widths alone, and the codes that are their own UTF-8 (SIMD path).
     pub w: [i16; 256],
     pub plain: [u8; 16],
-    /// Two-byte fonts: high byte -> table in `two`; table 0 is the default.
+    /// Composite fonts, by CID: high byte -> table in `two`; 0 is the default.
     pub hi: Vec<u16>,
     pub two: Vec<[u64; 256]>,
     pub wide: bool,
+    /// Vertical writing: the widths are what the pen moves in y.
+    pub vert: bool,
+    /// Composite fonts whose codes are not simply two-byte CIDs.
+    pub codes: Option<Box<Codes>>,
+    /// Character collection that explains `LATE` CIDs.
+    coll: Option<u8>,
     pub long: Vec<Box<[u8]>>,
     /// Gap (1/1000 em, with the character spacing) from which a jump inside a
     /// TJ array is a word space. Fitted on 1.7 million gaps in 400 papers.
     pub space: f32,
     late: Option<Box<Late>>,
+}
+
+/// How codes become glyphs if not by way of `Font::two` alone.
+pub struct Codes {
+    pub cmap: CMap,
+    /// ToUnicode, by code; `UNSET` where it is silent.
+    text: Pages,
+    far: HashMap<u32, u64>,
+}
+/// High byte -> table; table 0 is the default.
+type Pages = (Vec<u16>, Vec<Table>);
+
+impl Codes {
+    #[inline]
+    pub fn text(&self, code: u32) -> u64 {
+        if code < 65536 {
+            self.text.1[self.text.0[code as usize >> 8] as usize][code as usize & 255]
+        } else {
+            self.far.get(&code).copied().unwrap_or(UNSET)
+        }
+    }
+    fn set(&mut self, code: u32, t: u64) {
+        if code < 65536 {
+            *slot(&mut self.text.0, &mut self.text.1, code) = t;
+        } else {
+            self.far.insert(code, t);
+        }
+    }
+}
+
+fn slot<'a>(hi: &mut [u16], two: &'a mut Vec<Table>, code: u32) -> &'a mut u64 {
+    let h = (code >> 8 & 255) as usize;
+    if hi[h] == 0 {
+        hi[h] = two.len() as u16;
+        two.push(two[0]);
+    }
+    &mut two[hi[h] as usize][(code & 255) as usize]
 }
 
 /// A base encoding left for later: the default, and where to find better.
@@ -53,14 +100,14 @@ struct Late {
 }
 
 /// A text of at most 5 bytes, packed without a width.
-fn pack(s: &[u8]) -> u64 {
+pub fn pack(s: &[u8]) -> u64 {
     let mut v = [0u8; 8];
     v[..s.len()].copy_from_slice(s);
     u64::from_le_bytes(v) | (s.len() as u64) << 40
 }
 /// One UTF-16 unit, packed. NUL is no text, half a surrogate pair is U+FFFD.
 #[inline(always)]
-const fn pack16(u: u16) -> u64 {
+pub const fn pack16(u: u16) -> u64 {
     let u = u as u64;
     match u {
         0 => 0,
@@ -192,13 +239,20 @@ fn coded_name(font: &[u8], n: &[u8]) -> Option<u64> {
     Some(pack16(c))
 }
 
+/// Is the name `n` no more than the code `c`, after at most one letter?
+fn is_code(n: &[u8], c: usize) -> bool {
+    let d = n.strip_prefix(b"/").unwrap_or(n);
+    let d = if d.first().is_some_and(u8::is_ascii_alphabetic) { &d[1..] } else { d };
+    lex::uint(d, 0).is_some_and(|(k, e)| e == d.len() && k == c)
+}
+
 /// A character of a text string outside page content (close to WinAnsi).
 pub(crate) fn doc_char(c: u8) -> char {
     char::from_u32(WIN[c as usize] as u32).filter(|&u| u != '\0').unwrap_or(c as char)
 }
 
 /// Packed text of a text that may be too long to pack.
-fn intern(s: &str, long: &mut Vec<Box<[u8]>>) -> u64 {
+pub fn intern(s: &str, long: &mut Vec<Box<[u8]>>) -> u64 {
     if s.len() <= 5 {
         return pack(s.as_bytes());
     }
@@ -343,12 +397,11 @@ fn code(b: &[u8]) -> u32 {
 
 /// Most mappings read from one table. Codes have two bytes, so real tables
 /// stay far below; ranges written to be expanded over and over do not.
-const MAPS: usize = 1 << 18;
 
 /// Calls `f(code, packed text, "")` for each mapping of a ToUnicode CMap, or
 /// `f(code, 0, text)` if the text is too long to pack. Returns the work done.
 fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
-    let (mut i, mut left) = (0, MAPS);
+    let (mut i, mut left) = (0, FUEL);
     while let Some(p) = lex::find(b, b"beginbf", i) {
         i = lex::token_end(b, p);
         if p > 0 && (lex::is_reg(b[p - 1]) || b[p - 1] == b'/') {
@@ -360,14 +413,21 @@ fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
             _ => {}
         }
     }
-    MAPS - left
+    FUEL - left
 }
-fn cmap_block(b: &[u8], mut i: usize, mut range: bool, left: &mut usize, f: &mut impl FnMut(u32, u64, &str)) -> usize {
+/// Most assignments that ranges, however many, can lead to: there are 65536
+/// two-byte codes, but a few bytes of a hostile file could ask for billions.
+const FUEL: usize = 1 << 20;
+
+fn cmap_block(b: &[u8], mut i: usize, mut range: bool, fuel: &mut usize, f: &mut impl FnMut(u32, u64, &str)) -> usize {
     let (mut a, mut n) = ([0u32; 2], 0);
     let (mut d, mut s) = (Vec::new(), String::new());
     let mut text = |f: &mut dyn FnMut(u32, u64, &str), c: u32, d: &[u8]| {
         s.clear();
         utf16(d, &mut s);
+        if let Some(t) = glyph_text(&s) {
+            s = t;
+        }
         if s.len() <= 5 { f(c, pack(s.as_bytes()), "") } else { f(c, 0, &s) }
     };
     loop {
@@ -393,14 +453,8 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, left: &mut usize, f: &mut
                     continue;
                 }
                 n = 0;
-                let last = if range { a[1].min(a[0].saturating_add(0xffff)) } else { a[0] };
-                if range {
-                    let each = 1 + if hex.is_none() { d.len() / 8 } else { 0 };
-                    match left.checked_sub((last.saturating_sub(a[0]) as usize + 1) * each) {
-                        Some(n) => *left = n,
-                        None => return b.len(),
-                    }
-                }
+                let last = if range { a[1].min(a[0].saturating_add((*fuel as u32).min(0xffff))) } else { a[0] };
+                *fuel -= last.saturating_sub(a[0]) as usize;
                 match hex {
                     Some((u, 4)) => {
                         let mut u = u as u16;
@@ -560,16 +614,9 @@ pub(crate) fn cff_item(b: &[u8], (n, sz, o, _): Index, k: usize) -> Option<&[u8]
     b.get(base + be(b, o + k * sz, sz)?..base + be(b, o + (k + 1) * sz, sz)?)
 }
 
-/// Built-in encoding of a bare CFF font. If `b` is only the start of the font,
-/// None can also mean that it was cut too early.
-fn cff_encoding(b: &[u8], whole: bool, t: &mut Table, long: &mut Vec<Box<[u8]>>) -> Option<()> {
+/// Glyph id -> string id of its name.
+fn cff_sids(b: &[u8], charset: usize, n: usize) -> Option<Vec<usize>> {
     let be = |i: usize, n: usize| be(b, i, n);
-    let (strs, charset, enc, chars) = cff_top(b)?;
-    let strs = cff_index(b, strs)?;
-    if !whole && strs.3 > b.len() {
-        return None;
-    }
-    let n = if whole { cff_index(b, chars)?.0 } else { be(chars, 2)? };
     let mut sids = vec![0usize; 1];
     match charset {
         0..=2 => sids.extend(1..n.max(1)), // ISOAdobe; the expert sets are rare
@@ -588,6 +635,34 @@ fn cff_encoding(b: &[u8], whole: bool, t: &mut Table, long: &mut Vec<Box<[u8]>>)
             }
         }
     }
+    Some(sids)
+}
+
+/// `f(glyph id, name)` for a bare CFF font that names its glyphs.
+fn cff_names(b: &[u8], mut f: impl FnMut(u32, &[u8])) -> Option<()> {
+    let (strs, charset, _, chars) = cff_top(b)?;
+    let strs = cff_index(b, strs)?;
+    let sids = cff_sids(b, charset, cff_index(b, chars)?.0)?;
+    for (gid, &sid) in sids.iter().enumerate().skip(1) {
+        match CFF_STD.get(sid) {
+            Some(s) => f(gid as u32, s.as_bytes()),
+            None => f(gid as u32, cff_item(b, strs, sid - CFF_STD.len()).unwrap_or(b"")),
+        }
+    }
+    Some(())
+}
+
+/// Built-in encoding of a bare CFF font. If `b` is only the start of the font,
+/// None can also mean that it was cut too early.
+fn cff_encoding(b: &[u8], whole: bool, t: &mut Table, long: &mut Vec<Box<[u8]>>) -> Option<()> {
+    let be = |i: usize, n: usize| be(b, i, n);
+    let (strs, charset, enc, chars) = cff_top(b)?;
+    let strs = cff_index(b, strs)?;
+    if !whole && strs.3 > b.len() {
+        return None;
+    }
+    let n = if whole { cff_index(b, chars)?.0 } else { be(chars, 2)? };
+    let sids = cff_sids(b, charset, n)?;
     let mut put = |code: usize, gid: usize| {
         let sid = sids.get(gid).copied().unwrap_or(0);
         let nm = match CFF_STD.get(sid) {
@@ -623,7 +698,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
     let be = |i: usize, n: usize| be(b, i, n);
     let t = (0..be(4, 2)?).find(|k| b.get(12 + k * 16..16 + k * 16) == Some(b"cmap"))?;
     let base = be(12 + t * 16 + 8, 4)?;
-    let mut left = MAPS;
+    let mut fuel = FUEL;
     for k in 0..be(base + 2, 2)? {
         let r = base + 4 + k * 8;
         let (pid, eid) = (be(r, 2)?, be(r + 2, 2)?);
@@ -640,7 +715,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
                     let delta = be(s + 16 + n * 4 + q * 2, 2)?;
                     let ro = s + 16 + n * 6 + q * 2;
                     let off = be(ro, 2)?;
-                    left = left.checked_sub(end.saturating_sub(start) + 1)?;
+                    fuel = fuel.checked_sub(end.saturating_sub(start) + 1)?;
                     for c in start..=end.min(0xfffe) {
                         let g = if off == 0 {
                             c + delta
@@ -658,7 +733,7 @@ fn truetype_cmap(b: &[u8], mut f: impl FnMut(u32, u32)) -> Option<()> {
                 for q in 0..be(s + 12, 4)?.min(b.len()) {
                     let (c, e, g) = (be(s + 16 + q * 12, 4)?, be(s + 20 + q * 12, 4)?, be(s + 24 + q * 12, 4)?);
                     let first = c;
-                    left = left.checked_sub(e.saturating_sub(c).min(0xffff) + 1)?;
+                    fuel = fuel.checked_sub(e.min(c + 0xffff).saturating_sub(c) + 1)?;
                     for c in c..=e.min(c + 0xffff) {
                         f((g + c - first) as u32, c as u32);
                     }
@@ -750,6 +825,9 @@ impl Font {
             hi: Vec::new(),
             two: Vec::new(),
             wide: false,
+            vert: false,
+            codes: None,
+            coll: None,
             long: Vec::new(),
             space: 146.0,
             late: None,
@@ -766,11 +844,11 @@ impl Font {
             if let Some((n, _)) = v[1].and_then(|b| lex::reference(b, 0)) {
                 doc.stream(n, tu, usize::MAX);
             }
+            let enc = v[5];
             let v = v.map(|v| v.map(|v| doc.resolve(v)));
             let sub = v[0].and_then(lex::name).unwrap_or(b"");
             if sub == b"Type0" {
-                let symbol = v[4].and_then(lex::name).is_some_and(|n| contains(n, b"Symbol"));
-                f.load_wide(doc, v[2], symbol, tu);
+                f.load_wide(doc, v[2], enc, tu);
             } else {
                 f.load_simple(doc, sub, &v, tu);
             }
@@ -809,6 +887,11 @@ impl Font {
                             t[c] = glyph(b, s, e, long);
                             if t[c] == 0 && b[s..].starts_with(b"C") {
                                 t[c] = coded_name(base_font, &b[s..e]).unwrap_or(0);
+                            }
+                            // Type 3 fonts out of converters name glyphs by their
+                            // code alone ("s48"), and the code is then ASCII.
+                            if t[c] == 0 && sub == b"Type3" && (33..127).contains(&c) && is_code(&b[s..e], c) {
+                                t[c] = c as u64 | 1 << 40;
                             }
                         }
                     });
@@ -868,11 +951,23 @@ impl Font {
         });
     }
 
-    /// Text of a `LONG` glyph.
+    /// Appends the text of a `LONG` glyph.
     #[cold]
-    pub fn text(&self, doc: &Doc, glyph: u64) -> &[u8] {
+    pub fn text(&self, doc: &Doc, glyph: u64, out: &mut Vec<u8>) {
         let k = glyph as u32 as usize;
-        let Some(l) = self.late.as_ref().filter(|_| glyph & LATE != 0) else { return &self.long[k] };
+        if glyph & LATE == 0 {
+            return out.extend_from_slice(&self.long[k]);
+        }
+        let k = k & 0xffff;
+        if let Some(c) = self.coll {
+            let c = cmaps::collection(c);
+            return match c.text.get(k).copied().unwrap_or(0) {
+                0 => out.extend_from_slice("\u{fffd}".as_bytes()),
+                t if t >> 40 == LONG => out.extend_from_slice(&c.long[t as u32 as usize]),
+                t => out.extend_from_slice(&t.to_le_bytes()[..(t >> 40) as usize]),
+            };
+        }
+        let Some(l) = &self.late else { return };
         let all = l.found.get_or_init(|| {
             let (mut t, mut long) = (*l.default, Vec::new());
             with_buf(|b| built_in(doc, l.file, &mut t, &mut long, b));
@@ -882,86 +977,163 @@ impl Font {
             };
             t.iter().map(text).collect()
         });
-        &all[k & 255]
+        out.extend_from_slice(&all[k & 255]);
     }
 
-    fn slot(&mut self, code: u32) -> &mut u64 {
-        let h = (code >> 8 & 255) as usize;
-        if self.hi[h] == 0 {
-            self.hi[h] = self.two.len() as u16;
-            self.two.push(self.two[0]);
-        }
-        &mut self.two[self.hi[h] as usize][(code & 255) as usize]
-    }
-    fn set_text(&mut self, code: u32, t: u64) {
-        let s = self.slot(code);
+    fn set_text(&mut self, cid: u32, t: u64) {
+        let s = slot(&mut self.hi, &mut self.two, cid);
         *s = *s & !TEXT | t;
     }
 
-    fn load_wide(&mut self, doc: &Doc, desc: Option<&[u8]>, symbol: bool, tu: &[u8]) {
+    fn load_wide(&mut self, doc: &Doc, desc: Option<&[u8]>, enc: Option<&[u8]>, tu: &[u8]) {
         self.wide = true;
         self.hi = vec![0; 256];
         let desc = desc.and_then(|a| lex::array(a).next());
         let cid = desc.map_or(&b"<<>>"[..], |x| doc.resolve(x));
-        let [dw, w, fd] =
-            gather(cid, [b"DW", b"W", b"FontDescriptor"]).map(|v| v.map(|v| doc.resolve(v)));
-        let dw = dw.and_then(lex::num).unwrap_or(1000.0);
-        self.two.push([pack16(0xfffd) | width(dw); 256]);
+        let v = gather(cid, [b"DW", b"W", b"FontDescriptor", b"CIDSystemInfo", b"DW2", b"W2", b"CIDToGIDMap"]);
+        let gids = v[6].and_then(|g| lex::reference(g, 0));
+        let [dw, w, fd, info, dw2, w2, _] = v.map(|v| v.map(|v| doc.resolve(v)));
+        self.coll = info.and_then(|i| doc.get(i, b"Ordering")).and_then(|o| {
+            // Nearly always (Identity), a literal string.
+            let mut s = Vec::new();
+            match o.first()? {
+                b'<' => lex::hex(o, &mut s),
+                _ => drop(lex::unescape(o, 0, &mut s)),
+            }
+            cmaps::ordering(&s)
+        });
+        let plain = matches!(enc, None | Some(b"/Identity-H"));
+        if let Some(c) = enc.filter(|_| !plain).and_then(|e| CMap::load(doc, e, w.is_some() || w2.is_some())) {
+            self.vert = c.vert;
+            self.coll = self.coll.or(c.coll);
+            if !c.is_identity() {
+                let text = (vec![0; 256], vec![[UNSET; 256]]);
+                self.codes = Some(Box::new(Codes { cmap: c, text, far: HashMap::new() }));
+            }
+        }
 
+        let (w, dw) = if self.vert {
+            (w2, dw2.and_then(|d| lex::num(doc.resolve(lex::array(d).nth(1)?))).unwrap_or(-1000.0))
+        } else {
+            (w, dw.and_then(lex::num).unwrap_or(1000.0))
+        };
+        self.coll = self.coll.or_else(|| cmaps::ucs2(&tu[..tu.len().min(1024)]));
+        // Text that nobody names is looked for in the collection if need be.
+        let unknown = if self.coll.is_some() { LONG << 40 | LATE } else { pack16(0xfffd) };
+        self.two.push([unknown | width(dw); 256]);
         if let Some(w) = w {
-            let mut set = |c: usize, w: f32| {
-                if c < 65536 {
-                    let s = self.slot(c as u32);
-                    *s = *s & TEXT | width(w);
+            self.wide_widths(doc, w, dw);
+        }
+
+        let mut some = false;
+        let mut codes = self.codes.take();
+        cmap(tu, |c, p, s| {
+            some = true;
+            let t = if s.is_empty() { p } else { intern(s, &mut self.long) };
+            match &mut codes {
+                Some(m) => m.set(c, t),
+                None => self.set_text(c, t),
+            }
+        });
+        let form = codes.as_ref().map_or(0, |c| c.cmap.form);
+       
+        self.codes = codes;
+        if some || form != 0 {
+            return;
+        }
+        if let Some(c) = self.coll {
+            // Every glyph will need it: put it where it is found fast.
+            let c = cmaps::collection(c);
+            for (cid, &t) in c.text.iter().enumerate() {
+                // An index into the long texts of the collection stays late.
+                if t != 0 && t >> 40 != LONG {
+                    self.set_text(cid as u32, t);
                 }
-            };
-            let mut left = MAPS;
-            let mut it = lex::array(w).map(|v| doc.resolve(v));
-            while let (Some(a), Some(b)) = (it.next(), it.next()) {
-                let a = lex::num(a).unwrap_or(0.0) as usize;
-                if b.starts_with(b"[") {
-                    for (k, v) in lex::array(b).enumerate() {
-                        set(a.saturating_add(k), lex::num(doc.resolve(v)).unwrap_or(dw));
-                    }
-                } else if let Some(v) = it.next().and_then(lex::num) {
-                    let z = (lex::num(b).unwrap_or(0.0) as usize).min(65535);
-                    let Some(n) = left.checked_sub(z.saturating_sub(a) + 1) else { break };
-                    left = n;
-                    for c in a..=z {
-                        set(c, v);
-                    }
+            }
+            return;
+        }
+        self.ask_program(doc, fd, gids);
+    }
+
+    /// /W, or for vertical writing /W2, where two more numbers per glyph say
+    /// where to draw it.
+    fn wide_widths(&mut self, doc: &Doc, w: &[u8], default: f32) {
+        let more = if self.vert { 2 } else { 0 };
+        let mut fuel = FUEL;
+        let (hi, two) = (&mut self.hi, &mut self.two);
+        let mut set = |c: usize, w: f32| {
+            if c < 65536 {
+                let s = slot(hi, two, c as u32);
+                *s = *s & TEXT | width(w);
+            }
+        };
+        let mut it = lex::array(w).map(|v| doc.resolve(v));
+        while let (Some(a), Some(b)) = (it.next(), it.next()) {
+            let a = lex::num(a).unwrap_or(0.0) as usize;
+            if b.starts_with(b"[") {
+                for (k, v) in lex::array(b).step_by(1 + more).enumerate() {
+                    set(a.saturating_add(k), lex::num(doc.resolve(v)).unwrap_or(default));
+                }
+            } else if let Some(v) = it.next().and_then(lex::num) {
+                let z = (lex::num(b).unwrap_or(0.0) as usize).min(65535).min(a.saturating_add(fuel));
+                fuel -= z.saturating_sub(a) ;
+                for c in a..=z {
+                    set(c, v);
+                }
+                for _ in 0..more {
+                    it.next();
                 }
             }
         }
-        if tu.is_empty() {
-            // The Latin part of Adobe's Asian collections is ASCII in order.
-            let ordering = doc.get(cid, b"CIDSystemInfo").and_then(|i| doc.get(i, b"Ordering")).unwrap_or(b"");
-            if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1"].iter().any(|n| contains(ordering.get(..12.min(ordering.len())).unwrap_or(b""), n)) {
-                for c in 1..=95u32 {
-                    self.set_text(c, pack(&[31 + c as u8]));
-                    if contains(&ordering[..12.min(ordering.len())], b"Japan1") {
-                        self.set_text(230 + c, pack(&[31 + c as u8]));
-                    }
+    }
+
+    /// No text mapping given: CID -> glyph id -> character via the font itself.
+    fn ask_program(&mut self, doc: &Doc, fd: Option<&[u8]>, gids: Option<(u32, usize)>) {
+        let [tt, cff] = gather(fd.unwrap_or(b""), [b"FontFile2", b"FontFile3"]);
+        let Some((n, _)) = tt.or(cff).and_then(|v| lex::reference(v, 0)) else { return };
+        let mut b = Vec::new();
+        doc.stream(n, &mut b, usize::MAX);
+        // By glyph id; 0 is none.
+        let mut text = vec![0u64];
+        if b.first() == Some(&1) && tt.is_none() {
+            let long = &mut self.long;
+            cff_names(&b, |g, name| {
+                text.resize(g as usize + 1, 0);
+                text[g as usize] = glyph(name, 0, name.len(), long);
+            });
+        } else {
+            // Of several characters that share a glyph, the first one, but
+            // rather a letter than its lookalike.
+            let odd = |c: u32| matches!(c, 0..=31 | 0xa0 | 0xad | 0x2e80..=0x2fdf | 0xe000..=0xfaff | 0xfffd..=0xffff);
+            let mut chars = Vec::new();
+            truetype_cmap(&b, |g, c| {
+                let g = g as usize & 0xffff;
+                if g >= chars.len() {
+                    chars.resize(g + 1, 0);
+                }
+                if chars[g] == 0 || odd(chars[g]) && !odd(c) {
+                    chars[g] = c;
+                }
+            });
+            text.extend(chars.iter().skip(1).map(|&c| match char::from_u32(c) {
+                Some(c) if c != '\0' => pack(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                _ => 0,
+            }));
+        }
+        let mut set = |cid: u32, g: usize| {
+            if let Some(&t) = text.get(g).filter(|&&t| t != 0) {
+                self.set_text(cid, t);
+            }
+        };
+        match gids {
+            Some((n, _)) => {
+                b.clear();
+                doc.stream(n, &mut b, usize::MAX);
+                for (cid, g) in (0..65536).zip(b.chunks_exact(2)) {
+                    set(cid, code(g) as usize);
                 }
             }
-            // No text mapping given: glyph id -> character via the font itself.
-            let ff = fd.and_then(|x| lex::reference(lex::get(x, b"FontFile2")?, 0));
-            if let Some((n, _)) = ff {
-                let mut b = Vec::new();
-                doc.stream(n, &mut b, usize::MAX);
-                doc.spend(1 << 20);
-                truetype_cmap(&b, |g, c| {
-                    if let Some(c) = char::from_u32(c) {
-                        self.set_text(g, pack(c.encode_utf8(&mut [0; 4]).as_bytes()));
-                    }
-                });
-            }
-        } else {
-            let work = cmap(tu, |c, p, s| {
-                let t = if s.is_empty() { clean(p, symbol) } else { intern(s, &mut self.long) };
-                self.set_text(c, t);
-            });
-            doc.spend(32 * work);
+            None => (0..text.len().min(65536)).for_each(|g| set(g as u32, g)),
         }
     }
 }

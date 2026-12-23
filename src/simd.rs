@@ -126,6 +126,55 @@ pub unsafe fn copy_class(src: *const u8, dst: *mut u8, table: &[u8; 16]) -> (usi
     }
 }
 
+/// Decodes 32 hex digits: (the 16 bytes, how many characters in front are
+/// digits). Bytes past those are junk.
+#[inline(always)]
+pub unsafe fn hex32(p: *const u8) -> ([u8; 16], usize) {
+    #[cfg(target_feature = "avx2")]
+    {
+        use std::arch::x86_64::*;
+        let v = _mm256_loadu_si256(p as *const __m256i);
+        let at_most = |v, n| _mm256_cmpeq_epi8(_mm256_min_epu8(v, _mm256_set1_epi8(n)), v);
+        let digit = at_most(_mm256_sub_epi8(v, _mm256_set1_epi8(b'0' as i8)), 9);
+        let lower = _mm256_or_si256(v, _mm256_set1_epi8(32));
+        let alpha = at_most(_mm256_sub_epi8(lower, _mm256_set1_epi8(b'a' as i8)), 5);
+        let n = !(_mm256_movemask_epi8(_mm256_or_si256(digit, alpha)) as u32);
+        let low = _mm256_and_si256(v, _mm256_set1_epi8(15));
+        let x = _mm256_add_epi8(low, _mm256_and_si256(alpha, _mm256_set1_epi8(9)));
+        let x = _mm256_maddubs_epi16(x, _mm256_set1_epi16(0x0110));
+        let x = _mm256_permute4x64_epi64(_mm256_packus_epi16(x, x), 0b1000);
+        let mut r = [0; 16];
+        _mm_storeu_si128(r.as_mut_ptr() as *mut __m128i, _mm256_castsi256_si128(x));
+        (r, n.trailing_zeros() as usize)
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    hex32_scalar(p)
+}
+#[allow(dead_code)]
+unsafe fn hex32_scalar(p: *const u8) -> ([u8; 16], usize) {
+    let mut r = [0; 16];
+    for i in 0..32 {
+        let Some(d) = (*p.add(i) as char).to_digit(16) else { return (r, i) };
+        r[i / 2] |= (d as u8) << (4 * (1 - i % 2));
+    }
+    (r, 32)
+}
+
+/// How many of the 32 bytes at `p` come before the first of `( ) \\`.
+#[inline(always)]
+pub unsafe fn literal(p: *const u8) -> usize {
+    #[cfg(target_feature = "avx2")]
+    {
+        use std::arch::x86_64::*;
+        let v = _mm256_loadu_si256(p as *const __m256i);
+        let paren = _mm256_cmpeq_epi8(_mm256_or_si256(v, _mm256_set1_epi8(1)), _mm256_set1_epi8(b')' as i8));
+        let back = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\\' as i8));
+        (_mm256_movemask_epi8(_mm256_or_si256(paren, back)) as u32).trailing_zeros() as usize
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    (0..32).position(|i| matches!(*p.add(i), b'(' | b')' | b'\\')).unwrap_or(32)
+}
+
 /// Reads the number that ends just before `*i` (white space allowed) and moves
 /// `*i` to its first byte. `*i >= FRONT` and `b[..FRONT]` must be spaces.
 #[inline(always)]
@@ -224,7 +273,22 @@ fn num_back_scalar(b: &[u8], i: &mut usize) -> f32 {
         p -= 1;
     }
     *i = p;
+    if digits > 18 {
+        // More than `v` holds: some producers write 20 and more.
+        return long_number(b, p);
+    }
     r
+}
+
+/// The number at `i`, which has more digits than fit into 64 bits.
+#[cold]
+#[inline(never)]
+fn long_number(b: &[u8], i: usize) -> f32 {
+    let mut dot = false;
+    let body = i + matches!(b[i], b'-' | b'+') as usize;
+    let n = b[body..].iter().take_while(|&&c| c.is_ascii_digit() || c == b'.' && !std::mem::replace(&mut dot, true)).count();
+    let r = std::str::from_utf8(&b[body..body + n]).ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if b[i] == b'-' { -r } else { r }
 }
 
 /// Reads a number starting at `*i`. Up to 7 digits without a dot (nearly every
@@ -245,6 +309,7 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         *i = p + len;
         return f32::from_bits((v as i32 as f32).to_bits() ^ (neg as u32) << 31);
     }
+    let (first, start) = (*i, p);
     let (mut p, mut v, mut frac, mut dot) = (p, 0u64, 0usize, false);
     loop {
         let d = b[p].wrapping_sub(b'0');
@@ -259,6 +324,9 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         p += 1;
     }
     *i = p.max(*i + 1);
+    if p - start > 19 {
+        return long_number(b, first);
+    }
     let r = v as f32 * INV10[frac.min(19)];
     if neg { -r } else { r }
 }
@@ -301,6 +369,37 @@ mod tests {
             unsafe {
                 let p = b.as_ptr().add(1);
                 assert_eq!(hits(p), hits_scalar(p), "{b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_numbers() {
+        for t in ["558.31159999999999854", "-311.89999999999997726", "172.91329999999999245", "0.00000000000000000000005", "-99999999999999999999999", "7.00000000000000000000001"] {
+            let want: f32 = t.parse().unwrap();
+            let b = [&[b' '; FRONT][..], t.as_bytes(), &[b' '; 64]].concat();
+            let (mut i, mut j) = (FRONT, FRONT + t.len());
+            for got in [num_fwd(&b, &mut i), num_back(&b, &mut j)] {
+                assert!((got - want).abs() <= want.abs() * 1e-6, "{t}: {got}");
+            }
+            assert_eq!((i, j), (FRONT + t.len(), FRONT), "{t}");
+        }
+    }
+
+    #[test]
+    fn hex_digits() {
+        let mut s = 5;
+        for k in 0..100000 {
+            let at = k % 33;
+            let b: Vec<u8> = (0..32)
+                .map(|i| {
+                    let r = rng(&mut s) >> 20;
+                    if i < at { b"0123456789abcdefABCDEF"[r as usize % 22] } else { r as u8 }
+                })
+                .collect();
+            unsafe {
+                let (a, b) = (hex32(b.as_ptr()), hex32_scalar(b.as_ptr()));
+                assert!(a.1 == b.1 && a.1 >= at && a.0[..a.1 / 2] == b.0[..a.1 / 2]);
             }
         }
     }

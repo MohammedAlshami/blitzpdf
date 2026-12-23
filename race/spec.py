@@ -65,8 +65,26 @@ t("contents-split-array","abcd",P(b"",contents=b"[10 0 R 11 0 R]",more=C(B+b"[(a
 t("contents-split-op","ab",P(b"",contents=b"[10 0 R 11 0 R]",more=C(B+b"(ab)",b"Tj ET")))
 t("contents-indirect-array","ab",P(b"",contents=b"13 0 R",more={**C(B+b"(ab)",b"Tj ET"),13:b"[10 0 R 11 0 R]"}))
 t("contents-missing-piece","ab",P(b"",contents=b"[99 0 R 10 0 R]",more=C(B+b"(ab)Tj ET")))
-o=page(b""); o[3]=b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>"; o[6]=o[3].replace(b">>",b"/Contents 7 0 R/Resources<</Font<</F1 5 0 R>>>>>>"); o[7]=st(B+b"(ab) Tj ET"); o[2]=b"<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>"
+o=page(b""); o[3]=b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 999 999]>>"; o[6]=o[3].replace(b">>",b"/Contents 7 0 R/Resources<</Font<</F1 5 0 R>>>>>>"); o[7]=st(B+b"(ab) Tj ET"); o[2]=b"<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>"
 t("contents-missing","|ab",build(o)[0])
+# --- what is not seen
+t("off-page","ab",P(B+b"(ab) Tj ET BT /F1 12 Tf -500 700 Td (left) Tj ET BT /F1 12 Tf 72 -500 Td [(below)] TJ ET"))
+t("off-page-edge","ab cd",P(b"BT /F1 12 Tf 72 700 Td (ab) Tj 530 0 Td (cd) Tj ET"))
+t("form-bbox","ab",P(b"/X Do",res=b"<</Font<</F1 5 0 R>>/XObject<</X 6 0 R>>>>",more={6:st(B+b"(ab) Tj ET BT /F1 12 Tf 72 100 Td (cut) Tj ET",b"/Type/XObject/Subtype/Form/BBox[0 600 300 800]")}))
+t("long-numbers","ab cd",P(b"BT /F1 12 Tf 12.00000000000000000000 0 0 12.00000000000000000000 72.00000000000000000000 700.00000000000000000000 Tm /F1 1 Tf [(ab) -600.00000000000000000000 (cd)] TJ ET"))
+t("type3-coded-names","a0",P(b"BT /F9 12 Tf 72 700 Td (a0) Tj ET",res=b"<</Font<</F9 6 0 R>>>>",more={6:b"<</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FirstChar 48/LastChar 97/Encoding<</Differences[48/s48 97/s97]>>/CharProcs<<>>>>"}))
+t("actualtext-soft-hyphen","a-b",P(b"BT /F1 12 Tf 72 700 Td (a-) Tj /Span <</ActualText <FEFF00AD>>> BDC ( ) Tj EMC (b) Tj ET"))
+# --- right to left: noted from the first page that has it, which is read twice
+HE=b"/CIDInit/ProcSet findresource begin begincmap 1 begincodespacerange <00> <ff> endcodespacerange 4 beginbfchar <61> <05d0> <62> <05d1> <63> <05d2> <64> <05d3> endbfchar endcmap"
+def pages(*cs):
+    o=page(b""); o[2]=b"<</Type/Pages/Count %d/Kids[%s]>>"%(len(cs),b" ".join(b"%d 0 R"%(20+2*k) for k in range(len(cs))))
+    o[6]=F[:-2]+b"/ToUnicode 7 0 R>>"; o[7]=st(HE)
+    for k,c in enumerate(cs):
+        o[20+2*k]=b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 999 999]/Contents %d 0 R/Resources<</Font<</F1 5 0 R/H 6 0 R>>>>>>"%(21+2*k); o[21+2*k]=st(c)
+    return build(o)[0]
+en=B+b"(ab) Tj ET"; heb=b"BT /H 12 Tf 200 700 Td (ab) Tj -40 0 Td (cd) Tj ET"
+t("rtl-one-page","\u05d1\u05d0 \u05d3\u05d2",pages(heb))
+t("rtl-after-english","ab|\u05d1\u05d0 \u05d3\u05d2|ab|\u05d1\u05d0 \u05d3\u05d2",pages(en,heb,en,heb))
 # --- fonts from elsewhere
 G=b"<</Font<</F1 5 0 R>>/ExtGState<</G 6 0 R>>>>"
 t("gs-font","ab",P(b"/G gs BT 72 700 Td (ab) Tj ET",res=G,more={6:b"<</Font[5 0 R 12]>>"}))
