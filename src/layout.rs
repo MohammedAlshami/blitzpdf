@@ -811,7 +811,13 @@ impl<'d> Reader<'d, '_> {
             let w = (g as i64 >> 48) as f32 * 0.001 * st.fs * st.th;
             let n = g >> 40 & 255;
             let packed = g.to_le_bytes();
-            let text = if n == LONG { f.text(doc, g) } else { &packed[..n as usize] };
+            let mut long = Vec::new();
+            let text: &[u8] = if n == LONG {
+                f.text(doc, g, &mut long);
+                &long
+            } else {
+                &packed[..n as usize]
+            };
             let text = std::str::from_utf8(text).unwrap_or("\u{fffd}");
             let text = match text {
                 "\u{fb00}" => "ff",

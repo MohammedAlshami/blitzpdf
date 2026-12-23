@@ -3,6 +3,7 @@
 #[doc(hidden)]
 pub mod prof;
 mod batch;
+mod cmaps;
 mod crypt;
 mod doc;
 mod font;
