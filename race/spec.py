@@ -72,6 +72,7 @@ t("off-page","ab",P(B+b"(ab) Tj ET BT /F1 12 Tf -500 700 Td (left) Tj ET BT /F1 
 t("off-page-edge","ab cd",P(b"BT /F1 12 Tf 72 700 Td (ab) Tj 530 0 Td (cd) Tj ET"))
 t("form-bbox","ab",P(b"/X Do",res=b"<</Font<</F1 5 0 R>>/XObject<</X 6 0 R>>>>",more={6:st(B+b"(ab) Tj ET BT /F1 12 Tf 72 100 Td (cut) Tj ET",b"/Type/XObject/Subtype/Form/BBox[0 600 300 800]")}))
 t("long-numbers","ab cd",P(b"BT /F1 12 Tf 12.00000000000000000000 0 0 12.00000000000000000000 72.00000000000000000000 700.00000000000000000000 Tm /F1 1 Tf [(ab) -600.00000000000000000000 (cd)] TJ ET"))
+t("type3-coded-names","a0",P(b"BT /F9 12 Tf 72 700 Td (a0) Tj ET",res=b"<</Font<</F9 6 0 R>>>>",more={6:b"<</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FirstChar 48/LastChar 97/Encoding<</Differences[48/s48 97/s97]>>/CharProcs<<>>>>"}))
 # --- fonts from elsewhere
 G=b"<</Font<</F1 5 0 R>>/ExtGState<</G 6 0 R>>>>"
 t("gs-font","ab",P(b"/G gs BT 72 700 Td (ab) Tj ET",res=G,more={6:b"<</Font[5 0 R 12]>>"}))

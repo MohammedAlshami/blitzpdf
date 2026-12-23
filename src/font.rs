@@ -239,6 +239,13 @@ fn coded_name(font: &[u8], n: &[u8]) -> Option<u64> {
     Some(pack16(c))
 }
 
+/// Is the name `n` no more than the code `c`, after at most one letter?
+fn is_code(n: &[u8], c: usize) -> bool {
+    let d = n.strip_prefix(b"/").unwrap_or(n);
+    let d = if d.first().is_some_and(u8::is_ascii_alphabetic) { &d[1..] } else { d };
+    lex::uint(d, 0).is_some_and(|(k, e)| e == d.len() && k == c)
+}
+
 /// A character of a text string outside page content (close to WinAnsi).
 pub(crate) fn doc_char(c: u8) -> char {
     char::from_u32(WIN[c as usize] as u32).filter(|&u| u != '\0').unwrap_or(c as char)
@@ -880,6 +887,11 @@ impl Font {
                             t[c] = glyph(b, s, e, long);
                             if t[c] == 0 && b[s..].starts_with(b"C") {
                                 t[c] = coded_name(base_font, &b[s..e]).unwrap_or(0);
+                            }
+                            // Type 3 fonts out of converters name glyphs by their
+                            // code alone ("s48"), and the code is then ASCII.
+                            if t[c] == 0 && sub == b"Type3" && (33..127).contains(&c) && is_code(&b[s..e], c) {
+                                t[c] = c as u64 | 1 << 40;
                             }
                         }
                     });
