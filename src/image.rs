@@ -44,6 +44,11 @@ pub fn image(doc: &Doc, num: u32) -> Option<Image> {
     let space = if mask { Space::Gray } else { Space::read(doc, doc.get(dict, b"ColorSpace").unwrap_or(b"/DeviceGray"), 0) };
     let n = space.parts();
     let row = (w * n * bits).div_ceil(8);
+    // Samples that are not in the file cost as much as others, and a hundred
+    // bytes can claim millions of them.
+    if !doc.spend(16 * (row * h).saturating_sub(data.len())) {
+        return None;
+    }
     // Decode arrays only ever turn a picture into its negative in practice.
     let flip = doc.get(dict, b"Decode").and_then(|a| lex::array(a).next().and_then(lex::num)).is_some_and(|v| v >= 1.0);
     let gray = matches!(space, Space::Gray | Space::Ink);

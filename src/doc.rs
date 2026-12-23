@@ -6,7 +6,7 @@ use crate::font::Font;
 use crate::inflate::{Inflater, Sink};
 use crate::lex;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -30,6 +30,10 @@ const IN_STM: u64 = 2 << 62;
 const NONE: usize = usize::MAX;
 /// No stream is decoded in one piece beyond this size.
 const BIG: usize = 1 << 27;
+/// Walks over fewer bytes than this are not worth counting (see `Doc::walked`).
+const SHORT: usize = 1 << 12;
+/// Most white space, comments included, between the parts of an object.
+const GAP: usize = 1 << 10;
 
 /// An inflated object stream. The `number offset` pairs in front stay text:
 /// finding pair `k` in them is a popcount walk of a few nanoseconds, cheaper
@@ -166,6 +170,8 @@ pub struct Doc<'a> {
     fonts: Mutex<HashMap<u32, Arc<OnceLock<Font>>>>,
     /// Work left, in bytes handled: see `spend`.
     budget: AtomicI64,
+    /// Memory left for what stays: see `hold`.
+    room: AtomicI64,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +225,7 @@ impl<'a> Doc<'a> {
             repaired: false,
             fonts: Mutex::default(),
             budget: AtomicI64::new((1 << 28) + data.len() as i64 * 1032),
+            room: AtomicI64::new(((1 << 29) + data.len() as i64 * 256).min(1 << 33)),
         };
         if d.load_xref().is_some() {
             d.count = d.count.max(d.xref.len());
@@ -242,6 +249,21 @@ impl<'a> Doc<'a> {
     pub fn spend(&self, n: usize) -> bool {
         let n = n as i64;
         self.budget.fetch_sub(n, Ordering::Relaxed) > n
+    }
+
+    /// Asks for `n` bytes of memory that stay in use until the document is
+    /// closed: object streams, fonts, text. False once it has had its share,
+    /// which is far more than a file of its size can need.
+    pub(crate) fn hold(&self, n: usize) -> bool {
+        let n = n as i64;
+        self.room.fetch_sub(n, Ordering::Relaxed) > n
+    }
+
+    /// Pays for looking at `n` bytes to find something, if they were many. In
+    /// an honest file they never are, but a dictionary may be megabytes long
+    /// and be asked again and again.
+    pub(crate) fn walked(&self, n: usize) -> bool {
+        n < SHORT || self.spend(n)
     }
 
     /// The lazy index did not keep its promise: load again without.
@@ -304,9 +326,8 @@ impl<'a> Doc<'a> {
         let tail = self.data.len().saturating_sub(2048);
         let p = tail + lex::rfind(&self.data[tail..], b"startxref")?;
         let mut next = lex::uint(self.data, lex::ws(self.data, p + 9))?.0;
-        let mut seen = Vec::new();
-        while !seen.contains(&next) && next < self.data.len() {
-            seen.push(next);
+        let mut seen = HashSet::new();
+        while next < self.data.len() && seen.insert(next) {
             self.free = seen.len() as u64;
             let i = lex::ws(self.data, next);
             let tr = if self.data[i..].starts_with(b"xref") {
@@ -567,7 +588,10 @@ impl<'a> Doc<'a> {
             // The end of the file is missing, but this must not go unnoticed.
             self.encrypt = self.xref.iter().filter(|&&e| e & IN_FILE != 0).find_map(|e| {
                 let d = &b[obj_header(b, (e & (IN_FILE - 1)) as usize)?.1..];
-                let found = lex::get(d, b"Filter").and_then(lex::name) == Some(b"Standard");
+                // An object that is not closed goes on to the end of the file.
+                let (filter, n) = if self.spend(64) { lex::look_up(d, b"Filter") } else { return None };
+                self.spend(n);
+                let found = filter.and_then(lex::name) == Some(b"Standard");
                 (found && lex::get(d, b"O").is_some()).then_some(d)
             });
         }
@@ -588,7 +612,11 @@ impl<'a> Doc<'a> {
                     } else if place(old) < place(v) && n != s {
                         self.xref[n as usize] = v;
                     }
-                    let ty = lex::get(&o.data[off..], b"Type");
+                    if !self.spend(64) {
+                        break;
+                    }
+                    let (ty, walked) = lex::look_up(&o.data[off..], b"Type");
+                    self.spend(walked);
                     if ty.and_then(lex::name) == Some(b"Catalog") {
                         catalog = n;
                     }
@@ -615,10 +643,16 @@ impl<'a> Doc<'a> {
         // Opening a stream must never need another object stream, however
         // indirectly: a hostile file could make it recurse for ever. While the
         // flag is up, `obj` answers null for anything inside object streams.
+        struct Closed;
+        impl Drop for Closed {
+            // Also after a panic: in a batch this thread goes on to other files.
+            fn drop(&mut self) {
+                OPENING.set(false);
+            }
+        }
+        let _closed = Closed;
         OPENING.set(true);
-        let r = self.open_stm_inner(num);
-        OPENING.set(false);
-        r
+        self.open_stm_inner(num)
     }
 
     fn open_stm_inner(&self, num: u32) -> Option<ObjStm> {
@@ -631,7 +665,8 @@ impl<'a> Doc<'a> {
         if n > 1024 {
             s.table = s.pairs().collect();
         }
-        Some(s)
+        // They stay in memory, and a file can have thousands.
+        self.hold(s.data.capacity() + 16 * s.table.capacity()).then_some(s)
     }
 
     /// Bytes starting at object `num` (they may run on past its end).
@@ -646,6 +681,7 @@ impl<'a> Doc<'a> {
                     // A wrong offset casts doubt on the rows nobody looked
                     // at, too.
                     self.broken.store(true, Ordering::Relaxed);
+                    self.spend(GAP);
                     NULL
                 }
             };
@@ -655,10 +691,16 @@ impl<'a> Doc<'a> {
         }
         let id = (e >> 32 & 0x3fff_ffff) as usize;
         let Some(s) = self.stms.get(id, || self.open_stm(id as u32)) else { return NULL };
-        let hit = s.pair((e & 0xffff_ffff) as usize).filter(|o| o.0 == num);
-        match hit.or_else(|| s.pairs().find(|o| o.0 == num)) {
-            Some(o) => &s.data[o.1..],
-            None => NULL,
+        let (hit, walked) = s.pair((e & 0xffff_ffff) as usize);
+        let hit = hit.filter(|o| o.0 == num).or_else(|| {
+            let mut n = 0;
+            let hit = s.pairs().inspect(|_| n += 1).find(|o| o.0 == num);
+            self.spend(8 * n);
+            hit
+        });
+        match hit {
+            Some(o) if self.walked(walked) => &s.data[o.1..],
+            _ => NULL,
         }
     }
 
@@ -673,18 +715,20 @@ impl<'a> Doc<'a> {
     }
 
     pub fn get<'s>(&'s self, d: &'s [u8], key: &[u8]) -> Option<&'s [u8]> {
-        lex::get(d, key).map(|v| self.resolve(v))
+        let (v, n) = lex::look_up(d, key);
+        let paid = self.walked(n);
+        v.filter(|_| paid).map(|v| self.resolve(v))
     }
 
     fn raw_stream<'s>(&self, b: &'s [u8], body: usize, dict: &[u8]) -> Option<&'s [u8]> {
-        let mut s = lex::ws(b, body + dict.len());
+        let mut s = blanks(b, body + dict.len())?;
         if !b[s..].starts_with(b"stream") {
             return None;
         }
         s += 6;
-        let blanks = b[s..].iter().take_while(|&&c| c == b' ').count();
-        if matches!(b.get(s + blanks), Some(10 | 13)) {
-            s += blanks;
+        let spaces = b[s..].iter().take(GAP).take_while(|&&c| c == b' ').count();
+        if matches!(b.get(s + spaces), Some(10 | 13)) {
+            s += spaces;
         }
         if b.get(s) == Some(&13) {
             s += 1;
@@ -696,7 +740,7 @@ impl<'a> Doc<'a> {
         // the length is always direct.
         let len = lex::get(dict, b"Length").and_then(|l| Some(lex::uint(self.resolve(l), 0)?.0));
         if let Some(e) = len.and_then(|l| s.checked_add(l)).filter(|&e| e <= b.len()) {
-            if b[lex::ws(b, e)..].starts_with(b"endstream") {
+            if blanks(b, e).is_some_and(|e| b[e..].starts_with(b"endstream")) {
                 return Some(&b[s..e]);
             }
         }
@@ -813,7 +857,7 @@ impl<'a> Doc<'a> {
         let one = |v: Option<&'_ [u8]>| -> Vec<Vec<u8>> {
             let Some(v) = v else { return Vec::new() };
             if v.starts_with(b"[") {
-                lex::array(v).map(|x| self.resolve(x)).map(|x| x[..lex::skip(x, 0)].to_vec()).collect()
+                lex::array(v).take(16).map(|x| self.resolve(x)).map(|x| x[..lex::skip(x, 0)].to_vec()).collect()
             } else {
                 vec![v[..lex::skip(v, 0)].to_vec()]
             }
@@ -826,12 +870,15 @@ impl<'a> Doc<'a> {
             return Some(());
         }
         let (filters, parms) = (one(f), one(p.map(|v| self.resolve(v))));
+        if !self.walked(filters.iter().chain(&parms).map(|x| x.len()).sum()) {
+            return None;
+        }
         if filters.is_empty() {
             out.extend_from_slice(raw);
             return Some(());
         }
         let mut cur = raw.to_vec();
-        for (k, f) in filters.iter().enumerate().take(16) {
+        for (k, f) in filters.iter().enumerate() {
             let mut next = Vec::new();
             let parm = parms.get(k).map_or(&b""[..], |p| p);
             let int = |k: &[u8], d: usize| {
@@ -855,6 +902,10 @@ impl<'a> Doc<'a> {
                     *codec? = Some((name.to_vec(), parm.to_vec()));
                     break;
                 }
+            }
+            // The caller only sees, and pays for, what the last filter leaves.
+            if !self.spend(next.len()) {
+                return None;
             }
             let pred = int(b"Predictor", 1);
             if pred >= 2 {
@@ -901,16 +952,15 @@ impl<'a> Doc<'a> {
             *w |= 1 << (n % 64);
             let d = self.obj(n);
             let (mut kids, mut res) = (None, inherited);
-            let mut cost = 256;
-            for (k, v) in lex::dict(d) {
-                cost += v.len();
+            let mut it = lex::dict(d);
+            for (k, v) in it.by_ref() {
                 match k {
                     b"Kids" => kids = Some(self.resolve(v)),
                     b"Resources" => res = self.resolve(v),
                     _ => {}
                 }
             }
-            if !self.spend(cost) {
+            if !self.spend(256 + it.at()) {
                 return out;
             }
             match kids {
@@ -976,9 +1026,8 @@ impl<'a> Doc<'a> {
     /// (/Kids, resources in force, /Count) of a page-tree node.
     fn node<'s>(&'s self, l: Leaf<'s>) -> (Option<&'s [u8]>, &'s [u8], Option<usize>) {
         let (mut kids, mut res, mut count) = (None, l.inherited, None);
-        let mut cost = 256;
-        for (k, v) in lex::dict(self.obj(l.num)) {
-            cost += v.len();
+        let mut it = lex::dict(self.obj(l.num));
+        for (k, v) in it.by_ref() {
             match k {
                 b"Kids" => kids = Some(self.resolve(v)),
                 b"Resources" => res = self.resolve(v),
@@ -986,7 +1035,7 @@ impl<'a> Doc<'a> {
                 _ => {}
             }
         }
-        self.spend(cost);
+        self.spend(256 + it.at());
         (kids, res, count)
     }
 
@@ -1061,13 +1110,13 @@ impl ObjStm {
         Some(((a as u32, self.first.saturating_add(o).min(d.len())), j))
     }
 
-    /// Same as `pairs().nth(k)`.
-    fn pair(&self, k: usize) -> Option<(u32, usize)> {
+    /// Same as `pairs().nth(k)`, and how many bytes that walked over.
+    fn pair(&self, k: usize) -> (Option<(u32, usize)>, usize) {
         if k >= self.n {
-            return None;
+            return (None, 0);
         }
         if self.n > 1024 {
-            return self.table.get(k).copied();
+            return (self.table.get(k).copied(), 0);
         }
         #[cfg(target_feature = "avx2")]
         {
@@ -1094,7 +1143,7 @@ impl ObjStm {
                     }
                     strange &= (starts & starts.wrapping_neg()) - 1; // before the hit
                     if strange == 0 {
-                        return Some(self.pair_at(i + starts.trailing_zeros() as usize)?.0);
+                        return (self.pair_at(i + starts.trailing_zeros() as usize).map(|p| p.0), i);
                     }
                 }
                 if strange != 0 {
@@ -1105,7 +1154,12 @@ impl ObjStm {
                 i += 32;
             }
         }
-        self.pairs().nth(k)
+        let (mut p, mut at) = (None, 0);
+        for _ in 0..=k {
+            let Some((q, j)) = self.pair_at(lex::ws(&self.data, at)) else { return (None, at) };
+            (p, at) = (Some(q), j);
+        }
+        (p, at)
     }
 }
 
@@ -1129,14 +1183,24 @@ fn entry20(e: &[u8; 20]) -> Option<(u64, bool)> {
     Some((v * 100 + (b & 15) * 10 + (b >> 8 & 15), e[17] == b'f'))
 }
 
+/// `lex::ws`, but None if there is no end in sight: an object may be asked for
+/// a million times, and megabytes of blanks in it be crossed each time.
+#[inline]
+fn blanks(b: &[u8], i: usize) -> Option<usize> {
+    let end = i.saturating_add(GAP);
+    let e = lex::ws(&b[..end.min(b.len())], i);
+    (e < end).then_some(e)
+}
+
 fn obj_header(b: &[u8], at: usize) -> Option<(u32, usize)> {
     if at >= b.len() {
         return None;
     }
-    let (n, j) = lex::uint(b, lex::ws(b, at))?;
-    let (_, j) = lex::uint(b, lex::ws(b, j))?;
-    let j = lex::ws(b, j);
-    b[j..].starts_with(b"obj").then(|| (n as u32, lex::ws(b, j + 3)))
+    let (n, j) = lex::uint(b, blanks(b, at)?)?;
+    let (_, j) = lex::uint(b, blanks(b, j)?)?;
+    let j = blanks(b, j)?;
+    b[j..].starts_with(b"obj").then_some(())?;
+    Some((n as u32, blanks(b, j + 3)?))
 }
 
 fn unpredict(d: &mut Vec<u8>, pred: usize, row: usize, bpp: usize) {
@@ -1232,6 +1296,7 @@ fn a85(src: &[u8], out: &mut Vec<u8>) {
     let (mut v, mut n) = (0u32, 0);
     for &c in src {
         match c {
+            _ if out.len() > BIG => return,
             b'z' if n == 0 => out.extend_from_slice(&[0; 4]),
             b'!'..=b'u' => {
                 v = v.wrapping_mul(85).wrapping_add((c - b'!') as u32);

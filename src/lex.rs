@@ -382,7 +382,7 @@ impl<'a> Iterator for DictIter<'a> {
         let b = self.b;
         let i = ws(b, self.i);
         if b.get(i) != Some(&b'/') {
-            self.i = b.len();
+            (self.b, self.i) = (&b[..i], i); // stays at its end, for `at`
             return None;
         }
         let e = token_end(b, i + 1);
@@ -391,8 +391,21 @@ impl<'a> Iterator for DictIter<'a> {
         Some((&b[i + 1..e], &b[v.min(self.i)..self.i]))
     }
 }
+impl DictIter<'_> {
+    /// How far the walk has come.
+    pub fn at(&self) -> usize {
+        self.i
+    }
+}
 pub fn get<'a>(d: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    dict(d).find(|(k, _)| *k == key).map(|(_, v)| v)
+    look_up(d, key).0
+}
+/// `get`, and how many bytes it walked over.
+#[inline]
+pub fn look_up<'a>(d: &'a [u8], key: &[u8]) -> (Option<&'a [u8]>, usize) {
+    let mut it = dict(d);
+    let v = it.find(|(k, _)| *k == key).map(|(_, v)| v);
+    (v, it.i)
 }
 
 /// Iterates value slices of an array starting at `[`.

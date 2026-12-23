@@ -143,7 +143,12 @@ pub(crate) fn repair(doc: &Doc, pages: &mut [Page], fonts: &[FontInfo]) {
     let look = |(f, glyphs): &(u16, Vec<(u16, char, f32)>)| -> Vec<((u16, u16), char)> {
         let Some(p) = Program::load(doc, doc.obj(fonts[*f as usize].object)) else { return Vec::new() };
         let one = |&(code, claims, w): &(u16, char, f32)| {
-            let px = picture(&p.glyph(code)?, w)?;
+            // About 0.1 ms, and a file may have thousands of fonts that all
+            // show thousands of codes.
+            doc.spend(1 << 14).then_some(())?;
+            let drawn = p.glyph(code)?;
+            doc.spend(16 * drawn.iter().map(Vec::len).sum::<usize>());
+            let px = picture(&drawn, w)?;
             let g = guess(&px);
             let (k, &sure) = g.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
             let seen = net().classes[k];

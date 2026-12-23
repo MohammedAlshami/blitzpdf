@@ -12,6 +12,10 @@ categories = ["text-processing", "parser-implementations"]
 
 [dependencies]
 
+[[example]]
+name = "fuzz"
+path = "tools/hostile/fuzz.rs"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
