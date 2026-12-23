@@ -12,6 +12,7 @@ use crate::doc::Doc;
 use crate::font::{Font, LONG};
 use crate::lex;
 use crate::simd::{self, num_back, num_fwd, FRONT};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Readable bytes required after the content (SIMD loads may run over).
@@ -162,11 +163,83 @@ pub struct Interp<'d, 's> {
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Start of the last moved run: device position, offset in `out`.
+    at: (f32, f32),
+    run_at: usize,
     /// Content offsets of `cm` operators not applied yet.
     pending: Vec<u32>,
     /// Matrices of the first `mats.len()` entries of `pending`: their text
     /// has already left the window.
     mats: Vec<M>,
+    /// Resource categories (fonts, XObjects) met on this page.
+    found: Vec<Found<'d>>,
+    /// How much text longer than five bytes per glyph this page may still
+    /// print; stops one-byte codes that expand to half a kilobyte.
+    long_left: usize,
+    /// Open /ActualText span: output length at its start, nesting, the text.
+    actual: Option<(usize, u32, String)>,
+}
+
+/// A PDF text string: UTF-16 or UTF-8 with a mark, else (nearly) Latin-1.
+fn text_string(v: &[u8]) -> String {
+    let (mut raw, mut s) = (Vec::new(), String::new());
+    match v.first() {
+        Some(b'(') => drop(lex::unescape(v, 0, &mut raw)),
+        Some(b'<') => lex::hex(&v[1..], &mut raw),
+        _ => {}
+    }
+    match &raw[..] {
+        [0xfe, 0xff, u @ ..] => crate::font::utf16(u, &mut s),
+        [0xef, 0xbb, 0xbf, u @ ..] => s = String::from_utf8_lossy(u).into(),
+        u => s.extend(u.iter().map(|&c| c as char)),
+    }
+    s.retain(|c| !c.is_control());
+    s
+}
+
+/// Is `<<` at `i` followed by nothing but `/MCID n >>`? Tagged files have one
+/// of these in front of every line, and nothing in them matters to us.
+#[inline(always)]
+fn only_mcid(b: &[u8], i: usize) -> bool {
+    let i = i + 2 + (b[i + 2] == b' ') as usize;
+    b[i..i + 5] == *b"/MCID" && {
+        let mut k = i + 5;
+        while k < i + 16 && (b[k] == b' ' || b[k].is_ascii_digit()) {
+            k += 1;
+        }
+        b[k] == b'>'
+    }
+}
+
+struct Found<'d> {
+    /// Address of the resource dictionary, and the category in it.
+    key: (usize, &'static [u8]),
+    dict: &'d [u8],
+    /// Only for long dictionaries: charts can call 20000 images by name.
+    index: Option<HashMap<&'d [u8], &'d [u8]>>,
+}
+
+/// Does the TJ array `b` take a wide character spacing `tc` back with a kern
+/// after most letters? Some typesetters do, and then a word ends where that
+/// kern is missing. (Without such kerns it is just a letterspaced heading.)
+#[cold]
+fn cancelled(b: &[u8], tc: f32) -> bool {
+    let (mut i, mut back, mut all) = (1, 0, 0);
+    while all < 40 {
+        i = lex::ws(b, i);
+        match b.get(i) {
+            None | Some(b']') => break,
+            Some(b'(' | b'<') => i = lex::skip(b, i).max(i + 1),
+            Some(b'0'..=b'9' | b'-' | b'+' | b'.') => {
+                let e = lex::token_end(b, i).max(i + 1);
+                all += 1;
+                back += lex::num(&b[i..e]).is_some_and(|k| k > 0.5 * tc) as i32;
+                i = e;
+            }
+            _ => i += 1,
+        }
+    }
+    2 * back > all
 }
 
 /// Interpreter position within one content stream, kept between windows.
@@ -176,20 +249,20 @@ struct Cur<'d> {
     i: usize,
     in_text: bool,
     stack: Vec<State>,
-    /// The /Font resources, read in one go at the first `Tf`.
-    names: Option<Vec<(&'d [u8], &'d [u8])>>,
     /// Direct-mapped cache of loaded fonts, keyed by the bytes of the name.
     quick: [(u64, *const Font); 32],
 }
 
 impl<'d> Cur<'d> {
     fn new(res: &'d [u8], depth: usize) -> Self {
-        Cur { res, depth, i: FRONT, in_text: false, stack: Vec::new(), names: None, quick: [(0, std::ptr::null()); 32] }
+        Cur { res, depth, i: FRONT, in_text: false, stack: Vec::new(), quick: [(0, std::ptr::null()); 32] }
     }
 }
 
 /// History DEFLATE matches may reach back to.
 const HIST: usize = 32768;
+/// A window that has grown to this size is cut, whatever is in it.
+const HUGE: usize = 1 << 26;
 /// Tokens kept before the cursor: no operator reads more than 6 back.
 const BACK: usize = 8;
 
@@ -215,6 +288,8 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            at: (f32::MAX, 0.0),
+            run_at: start,
             out,
             sc,
             st: State {
@@ -239,6 +314,9 @@ impl<'d, 's> Interp<'d, 's> {
             moved: true,
             pending: Vec::new(),
             mats: Vec::new(),
+            found: Vec::new(),
+            long_left: 1 << 24,
+            actual: None,
         };
         let mut cur = Cur::new(p.resources, 0);
         if let Some(c) = lex::get(p.dict, b"Contents") {
@@ -263,10 +341,44 @@ impl<'d, 's> Interp<'d, 's> {
         it.sc.content.push(buf);
     }
 
+    /// The entry `name` of a resource category such as /Font.
+    fn find(&mut self, res: &'d [u8], kind: &'static [u8], name: &[u8]) -> Option<&'d [u8]> {
+        let key = (res.as_ptr() as usize, kind);
+        let k = match self.found.iter().position(|f| f.key == key) {
+            Some(k) => k,
+            None => {
+                let dict = self.doc.get(res, kind).unwrap_or(b"");
+                let dict = &dict[..lex::skip(dict, 0)];
+                if !self.doc.spend(64 + 8 * dict.len()) {
+                    return None;
+                }
+                let index = (dict.len() > 2048).then(|| {
+                    let mut m = HashMap::new();
+                    for (k, v) in lex::dict(dict) {
+                        m.entry(k).or_insert(v); // as with `lex::get`, the first counts
+                    }
+                    m
+                });
+                if self.found.len() == 16 {
+                    self.found.clear();
+                }
+                self.found.push(Found { key, dict, index });
+                self.found.len() - 1
+            }
+        };
+        match &self.found[k].index {
+            Some(m) => m.get(name).copied(),
+            None => lex::get(self.found[k].dict, name),
+        }
+    }
+
     /// `f` is the value of an entry in a /Font resource dictionary.
     fn load_font(&mut self, f: &'d [u8]) -> *const Font {
         let num = lex::reference(f, 0).map_or(0, |r| r.0);
         let hit = self.sc.fonts.iter().position(|x| x.0 == num && num != 0);
+        if hit.is_some_and(|k| k > 64 && !self.doc.spend(k)) {
+            return std::ptr::null();
+        }
         let k = hit.unwrap_or_else(|| {
             let cell = if num != 0 {
                 self.doc.font(num)
@@ -312,7 +424,12 @@ impl<'d, 's> Interp<'d, 's> {
     fn slide(&mut self, cur: &mut Cur<'d>, buf: &mut Vec<u8>, base: usize) -> Option<usize> {
         self.run(buf, cur, false);
         let end = buf.len();
-        let from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
+        let mut from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
+        if end > HUGE {
+            // No honest token is that long (or that far from its operator).
+            from = end - HIST;
+            cur.i = cur.i.max(from);
+        }
         // Worth it only if much goes; else a huge token is under way: grow.
         if from < FRONT + end / 4 {
             return None;
@@ -320,6 +437,7 @@ impl<'d, 's> Interp<'d, 's> {
         for k in self.mats.len()..self.pending.len() {
             self.mats.push(matrix_back(buf, self.pending[k] as usize));
         }
+        self.doc.spend(from - FRONT);
         buf.copy_within(from..end, FRONT);
         buf.truncate(FRONT + end - from);
         cur.i -= from - FRONT;
@@ -345,9 +463,9 @@ impl<'d, 's> Interp<'d, 's> {
         }
         let (res, depth) = (cur.res, cur.depth);
         let mut stack = std::mem::take(&mut cur.stack);
-        let mut names = cur.names.take();
         let quick = &mut cur.quick;
         let mut no_skip = 0; // `q` before this offset is known to hold text
+        let mut no_dict = 0; // `<<` before this offset is known to be unclosed
         let (mut in_text, mut i) = (cur.in_text, cur.i);
         self.make_room(end - i.min(end));
         // Whatever ends at or after `safe` might continue in the next window.
@@ -371,7 +489,13 @@ impl<'d, 's> Interp<'d, 's> {
                 let from = i;
                 let undo = if LAST { None } else { Some((self.checkpoint(), self.st, self.tm, self.tlm)) };
                 match c {
-                    b'<' if b[i + 1] == b'<' => i += 2, // keep scanning inside
+                    b'<' if b[i + 1] == b'<' => {
+                        if only_mcid(b, i) || i < no_dict {
+                            i += 2; // keep scanning inside
+                        } else {
+                            i = self.dict(b, i, end, if LAST { None } else { Some(safe) }, &mut no_dict);
+                        }
+                    }
                     b'(' | b'<' if in_text => {
                         i = self.bet_string(b, i, end);
                     }
@@ -405,7 +529,15 @@ impl<'d, 's> Interp<'d, 's> {
                     while REG[b[i] as usize] {
                         i += 1;
                     }
-                    continue; // no operator we need has three letters
+                    if self.actual.is_some() {
+                        if !LAST && i >= safe {
+                            i = at;
+                            break;
+                        }
+                        self.marked(&b[at..i]);
+                        self.make_room(end - i.min(end));
+                    }
+                    continue; // no other operator we need has three letters
                 }
             }
             if !LAST && i >= safe {
@@ -442,6 +574,9 @@ impl<'d, 's> Interp<'d, 's> {
                             i = to;
                             continue;
                         }
+                    }
+                    if self.st.hi - self.st.lo > 16 {
+                        self.settle(b); // else every Q brings them all back
                     }
                     if stack.len() < 4096 {
                         stack.push(self.st);
@@ -484,10 +619,7 @@ impl<'d, 's> Interp<'d, 's> {
                         continue;
                     }
                     let n = name_back(b, p);
-                    let names = names.get_or_insert_with(|| {
-                        self.doc.get(res, b"Font").map_or(Vec::new(), |d| lex::dict(d).collect())
-                    });
-                    let f = names.iter().find(|x| x.0 == n).map(|x| x.1);
+                    let f = self.find(res, b"Font", n);
                     self.st.font = f.map_or(std::ptr::null(), |f| self.load_font(f));
                     *slot = (q, self.st.font);
                 }
@@ -531,17 +663,81 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         // Blank stretches are crossed in steps of 32, perhaps past the end.
-        (cur.stack, cur.names, cur.in_text, cur.i) = (stack, names, in_text, i.min(safe));
+        (cur.stack, cur.in_text, cur.i) = (stack, in_text, i.min(safe));
+    }
+
+    /// A dictionary at `i` in the content: returns the index past it, and past
+    /// its `BDC` if there is one. What reaches `safe` must be seen again with
+    /// more data, so nothing may be changed then.
+    #[inline(never)]
+    fn dict(&mut self, b: &[u8], i: usize, end: usize, safe: Option<usize>, no_dict: &mut usize) -> usize {
+        let lim = end.min(i + (1 << 16));
+        let e = lex::skip(&b[..lim], i);
+        if e >= lim {
+            if safe.is_some() && lim == end {
+                return end;
+            }
+            *no_dict = lim;
+            return i + 2;
+        }
+        let k = lex::ws(&b[..end], e);
+        if safe.is_some_and(|s| k + 3 >= s) {
+            return end;
+        }
+        if !b[k..].starts_with(b"BDC") {
+            return e;
+        }
+        match &mut self.actual {
+            Some(a) => a.1 += 1,
+            None => {
+                if let Some(v) = lex::get(&b[i..e], b"ActualText") {
+                    self.actual = Some((self.out.len(), 0, text_string(v)));
+                }
+            }
+        }
+        k + 3
+    }
+
+    /// Marked-content operators inside an /ActualText span.
+    #[cold]
+    fn marked(&mut self, op: &[u8]) {
+        let Some(a) = &mut self.actual else { return };
+        match op {
+            b"BDC" | b"BMC" => a.1 += 1,
+            b"EMC" if a.1 > 0 => a.1 -= 1,
+            b"EMC" => self.end_actual(),
+            _ => {}
+        }
+    }
+
+    /// Puts the /ActualText in place of the glyphs shown since `BDC`.
+    fn end_actual(&mut self) {
+        let Some((from, _, text)) = self.actual.take() else { return };
+        let from = from.min(self.out.len());
+        let seg = &self.out[from..];
+        let shown = |b: &&u8| !matches!(**b, b' ' | b'\n');
+        // Nothing visible (or nothing to say): what is there is good enough.
+        let Some(lead) = seg.iter().position(|b| shown(&b)) else { return };
+        if text.is_empty() || seg.iter().filter(shown).eq(text.as_bytes().iter().filter(shown)) {
+            return;
+        }
+        self.out.truncate(from + lead);
+        self.out.extend_from_slice(text.as_bytes());
     }
 
     fn form(&mut self, res: &'d [u8], name: &[u8], depth: usize) {
         self.note_end();
         let doc = self.doc;
-        let Some(x) = doc.get(res, b"XObject").and_then(|x| lex::get(x, name)) else { return };
+        let Some(x) = self.find(res, b"XObject", name) else { return };
         let Some((n, _)) = lex::reference(x, 0) else { return };
         let d = doc.obj(n);
-        if lex::get(d, b"Subtype").and_then(lex::name) != Some(b"Form") {
-            return;
+        match lex::get(d, b"Subtype") {
+            Some(s) if lex::name(s) == Some(b"Form") => {}
+            Some(_) => return,
+            None => {
+                doc.spend(4 * lex::skip(d, 0)); // unclosed: that was a long walk
+                return;
+            }
         }
         let mut buf = self.sc.content.pop().unwrap_or_default();
         buf.clear();
@@ -549,6 +745,7 @@ impl<'d, 's> Interp<'d, 's> {
         let (st, tm, tlm, adv) = (self.st, self.tm, self.tlm, self.adv);
         let pending = std::mem::take(&mut self.pending);
         let mats = std::mem::take(&mut self.mats);
+        let actual = self.actual.take();
         (self.st.lo, self.st.hi) = (0, 0);
         if let Some(m) = doc.get(d, b"Matrix") {
             let v: Vec<f32> = lex::array(m).filter_map(lex::num).collect();
@@ -563,6 +760,7 @@ impl<'d, 's> Interp<'d, 's> {
         (self.st, self.tm, self.tlm, self.adv) = (st, tm, tlm, adv);
         self.pending = pending;
         self.mats = mats;
+        self.actual = actual;
         self.moved = true;
         self.sc.content.push(buf);
     }
@@ -617,9 +815,10 @@ impl<'d, 's> Interp<'d, 's> {
         unsafe { self.out.set_len(len) };
     }
 
-    /// Compares where this run starts with where the last one ended.
+    /// Compares where this run starts with where the last one ended. Returns
+    /// where the last run is in `out` if this one is printed on top of it.
     #[inline(always)]
-    fn separate(&mut self) {
+    fn separate(&mut self) -> Option<usize> {
         self.moved = false;
         let (t, c) = (&self.tm, &self.st.ctm);
         let (ux, uy) = (t[0] * c[0] + t[1] * c[2], t[0] * c[1] + t[1] * c[3]);
@@ -627,10 +826,16 @@ impl<'d, 's> Interp<'d, 's> {
         let size = len * self.st.fs.abs();
         let r = size.max(self.size);
         self.size = size;
-        if self.out.len() == self.page_start {
-            return;
-        }
         let (x, y) = self.device(self.adv);
+        let over = (x - self.at.0).abs() + (y - self.at.1).abs() < 0.1 * r;
+        let last_run = over.then_some(self.run_at);
+        if !over {
+            self.at = (x, y);
+        }
+        if self.out.len() == self.page_start {
+            self.run_at = self.page_start;
+            return None;
+        }
         let (dx, dy) = (x - self.end.0, y - self.end.1);
         let along = (dx * ux + dy * uy) / len;
         let across = (dy * ux - dx * uy).abs() / len;
@@ -639,8 +844,25 @@ impl<'d, 's> Interp<'d, 's> {
             if last != b'\n' {
                 self.out.push(b'\n');
             }
-        } else if along > 0.16 * r && last != b' ' && last != b'\n' {
+        } else if along > 0.14 * r && last != b' ' && last != b'\n' {
             self.out.push(b' ');
+        }
+        if !over {
+            self.run_at = self.out.len();
+        }
+        last_run
+    }
+
+    /// Shadows and fake bold print a string twice, a hair apart: `out[mark..]`
+    /// goes if it repeats the run at `last`.
+    #[cold]
+    fn drop_copy(&mut self, last: usize, mark: usize) {
+        let ink = |b: &u8| !matches!(b, b' ' | b'\n');
+        if let Some((old, new)) = self.out.get(last..).and_then(|s| s.split_at_checked(mark.checked_sub(last)?)) {
+            let skip = new.iter().position(ink).unwrap_or(0);
+            if !old.is_empty() && old == &new[skip..] {
+                self.out.truncate(mark);
+            }
         }
     }
 
@@ -662,7 +884,7 @@ impl<'d, 's> Interp<'d, 's> {
                 let src = b.as_ptr().add(i);
                 let (k, sp) = simd::copy_class(src, r.op, &f.plain);
                 r.op = r.op.add(k);
-                r.w += simd::width_sum(src, k, &f.w);
+                r.w = r.w.wrapping_add(simd::width_sum(src, k, &f.w));
                 r.n += k as i32;
                 r.sp += sp;
                 i += k;
@@ -722,6 +944,32 @@ impl<'d, 's> Interp<'d, 's> {
         i
     }
 
+    /// `glyphs` for text where the character spacing is as wide as a blank
+    /// (see `cancelled`): glyphs with no kern between them are words apart.
+    #[cold]
+    fn glyphs_loose(&mut self, f: &Font, b: &[u8], i: usize, end: usize, r: &mut Run) -> usize {
+        self.sync(r);
+        let (from, n) = (self.out.len(), r.n);
+        let i = self.glyphs(f, b, i, end, r);
+        self.sync(r);
+        let text = String::from_utf8_lossy(&self.out[from..]).into_owned();
+        // Not if a glyph stands for several characters: which is which?
+        if r.n - n > 1 && text.chars().count() == (r.n - n) as usize {
+            self.out.truncate(from);
+            let mut last = ' ';
+            for c in text.chars() {
+                if last != ' ' && c != ' ' {
+                    self.out.push(b' ');
+                }
+                self.out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                last = c;
+            }
+        }
+        self.make_room(end - i.min(end));
+        r.op = self.begin().op;
+        i
+    }
+
     fn room(&self, r: &Run) -> usize {
         self.out.as_ptr() as usize + self.out.capacity() - r.op as usize
     }
@@ -730,7 +978,7 @@ impl<'d, 's> Interp<'d, 's> {
     #[inline(always)]
     fn emit(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
         let l = (e >> 40 & 255) as usize;
-        r.w += (e as i64 >> 48) as i32;
+        r.w = r.w.wrapping_add((e as i64 >> 48) as i32);
         r.n += 1;
         if l == LONG as usize {
             self.emit_long(f, e, left, r);
@@ -746,7 +994,11 @@ impl<'d, 's> Interp<'d, 's> {
     #[cold]
     fn emit_long(&mut self, f: &Font, e: u64, left: usize, r: &mut Run) {
         self.sync(r);
-        self.out.extend_from_slice(f.text(self.doc, e));
+        let t = f.text(self.doc, e);
+        if let Some(n) = self.long_left.checked_sub(t.len()) {
+            self.long_left = n;
+            self.out.extend_from_slice(t);
+        }
         self.make_room(left);
         r.op = self.begin().op;
     }
@@ -776,15 +1028,19 @@ impl<'d, 's> Interp<'d, 's> {
         let Some(f) = self.cur_font() else { return lex::skip(&b[..end], i).max(i + 1) };
         self.settle(b);
         let undo = self.checkpoint();
+        let mut over = None;
         if self.moved {
             self.note_end();
-            self.separate();
+            over = self.separate();
         }
         let mut r = self.begin();
         let j = self.glyphs(f, b, i, end, &mut r);
         self.advance(&r, 0.0, 0.0);
         let k = if b[j] == b'T' { j } else { lex::ws(&b[..end], j) };
         if b[k] == b'T' && b[k + 1] == b'j' {
+            if let Some(last) = over {
+                self.drop_copy(last, undo.len);
+            }
             return k + 2;
         }
         self.rollback(undo);
@@ -814,6 +1070,16 @@ impl<'d, 's> Interp<'d, 's> {
         let undo = self.checkpoint();
         let mut r = self.begin();
         let (mut kern, mut gap) = (0f32, 0f32);
+        // Character spacing widens every gap; tightly set lines need it counted.
+        let (mut space, mut loose) = (f.space, false);
+        if self.st.tc != 0.0 {
+            let tc = 1000.0 * self.st.tc / self.st.fs;
+            loose = tc > f.space && cancelled(&b[start..end], tc);
+            if loose || tc <= f.space {
+                space -= tc;
+            }
+        }
+        let mut over = None;
         let mut i = start + 1;
 while i < end {
             match b[i] {
@@ -824,7 +1090,7 @@ while i < end {
                         self.adv += kern * 0.001 * self.st.fs * self.st.th;
                         kern = 0.0;
                         self.sync(&r);
-                        self.separate();
+                        over = self.separate();
                         r.op = self.begin().op;
                     } else if r.op as usize > self.out.as_ptr() as usize {
                         // SAFETY: there is a written byte before `op`, and
@@ -832,10 +1098,14 @@ while i < end {
                         unsafe {
                             let last = *r.op.sub(1);
                             *r.op = b' ';
-                            r.op = r.op.add((gap > f.space && last != b' ' && last != b'\n') as usize);
+                            r.op = r.op.add((gap > space && last != b' ' && last != b'\n') as usize);
                         }
                     }
                     gap = 0.0;
+                    if loose {
+                        i = self.glyphs_loose(f, b, i, end, &mut r);
+                        continue;
+                    }
                     i = self.glyphs(f, b, i, end, &mut r);
                 }
                 b'0'..=b'9' | b'-' | b'+' | b'.' => {
@@ -866,6 +1136,9 @@ while i < end {
         self.moved |= gap != 0.0;
         let k = if b[i] == b'T' { i } else { lex::ws(&b[..end], i) };
         if b[k] == b'T' && b[k + 1] == b'J' {
+            if let Some(last) = over {
+                self.drop_copy(last, undo.len);
+            }
             return k + 2;
         }
         self.rollback(undo);
@@ -880,6 +1153,7 @@ while i < end {
             pen: (self.adv, self.tail, self.end, self.dirty),
             size: self.size,
             moved: self.moved,
+            run: (self.at, self.run_at),
         }
     }
     /// The bet was lost: forget the text just written.
@@ -888,6 +1162,7 @@ while i < end {
         self.out.truncate(u.len);
         (self.adv, self.tail, self.end, self.dirty) = u.pen;
         (self.size, self.moved) = (u.size, u.moved);
+        (self.at, self.run_at) = u.run;
     }
 }
 
@@ -896,4 +1171,5 @@ struct Undo {
     pen: (f32, f32, (f32, f32), bool),
     size: f32,
     moved: bool,
+    run: ((f32, f32), usize),
 }

@@ -58,3 +58,7 @@ Unicode Standard, and to make copies of this file in any form for
 internal or external distribution as long as this notice remains
 attached.
 ```
+
+## Glyph recogniser (`data/shape.bin`)
+Weights of a small network trained by `tools/glyphs/` on the outlines of fonts embedded in open-access research papers (PubMed
+Central). It holds no font data: only what tells one character from another.

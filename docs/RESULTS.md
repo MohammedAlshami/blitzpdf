@@ -77,3 +77,21 @@ gave 0 of 3000 after.
 | new inflate with assembly loop | x1.24 |
 | RC4/MD5 rewrite (pdfspec only: x1.11) | |
 | new open phase and threads (auto threads: x1.45) | x1.02 |
+
+## Layout, tables, pictures, glyph shapes (2026-12-23)
+Measured on research papers from PubMed Central; "unseen" papers were never used to tune anything here.
+
+| What | Against | Result |
+|---|---|--:|
+| Characters found, 300 papers, 11.8 M characters | PDFium | 99.2% before the fixes below, same size 100.000%, same order 99.97% |
+| Tables found, 860 tables in 390 unseen papers | the article's XML | 97.9% (PyMuPDF `find_tables`: 23.5%) |
+| Table cells, F1 | same | 82.5 (PyMuPDF: 15.6) |
+| Cell neighbours right and below, F1 | same | 78.4 (PyMuPDF: 13.9) |
+| Pictures, 80 papers | MuPDF | 65% the same pixels, 31% close (colour conversion), 3.5% different (CMYK JPEG of one file) |
+| Glyph recogniser, fonts it never saw | the fonts' own names | 98.3% right; 99.7% where it is at least 90% sure |
+| Survival, 10,742 papers | | no crash, no time-out |
+
+On 700 papers the recogniser named 7,174 characters without a meaning and corrected 9,345 with a wrong one ("p 5 0.05" for
+"p = 0.05"), in 42% of the papers.
+
+Repeat: `race/chars.py`, `race/tables.py`, `race/images.py`, `race/survive.py`; the network: `tools/glyphs/`.

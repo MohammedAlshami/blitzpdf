@@ -5,13 +5,15 @@ use crate::crypt::Crypt;
 use crate::font::Font;
 use crate::inflate::{Inflater, Sink};
 use crate::lex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static INF: RefCell<Vec<Box<Inflater>>> = const { RefCell::new(Vec::new()) };
+    /// This thread is opening an object stream.
+    static OPENING: Cell<bool> = const { Cell::new(false) };
 }
 /// Lends out a decoder. A sink may start decoding another stream (a font, a
 /// form) while the first is still under way, hence a pool.
@@ -24,6 +26,8 @@ fn inflate(src: &[u8], out: &mut Vec<u8>, max: usize, sink: Option<&mut Sink>) {
 const IN_FILE: u64 = 1 << 62;
 const IN_STM: u64 = 2 << 62;
 const NONE: usize = usize::MAX;
+/// No stream is decoded in one piece beyond this size.
+const BIG: usize = 1 << 27;
 
 /// An inflated object stream. The `number offset` pairs in front stay text:
 /// finding pair `k` in them is a popcount walk of a few nanoseconds, cheaper
@@ -154,6 +158,8 @@ pub struct Doc<'a> {
     root: u32,
     repaired: bool,
     fonts: Mutex<HashMap<u32, Arc<OnceLock<Font>>>>,
+    /// Work left, in bytes handled: see `spend`.
+    budget: AtomicI64,
 }
 
 #[derive(Clone, Copy)]
@@ -203,6 +209,7 @@ impl<'a> Doc<'a> {
             root: 0,
             repaired: false,
             fonts: Mutex::default(),
+            budget: AtomicI64::new((1 << 28) + data.len() as i64 * 1032),
         };
         if d.load_xref().is_some() {
             d.count = d.count.max(d.xref.len());
@@ -212,6 +219,15 @@ impl<'a> Doc<'a> {
             d.repair()?;
         }
         Ok(d)
+    }
+
+    /// Pays for `n` bytes of work; false once the document has had its share.
+    /// DEFLATE grows data at most 1032 times, so reading every stream once is
+    /// always affordable: only files that reuse the same data to multiply work
+    /// (forms in forms, a thousand fonts sharing one huge CMap) run dry.
+    pub fn spend(&self, n: usize) -> bool {
+        let n = n as i64;
+        self.budget.fetch_sub(n, Ordering::Relaxed) > n
     }
 
     /// The lazy index did not keep its promise: load again without.
@@ -375,6 +391,9 @@ impl<'a> Doc<'a> {
         let (_, body) = obj_header(b, at)?;
         let dict = &b[body..lex::skip(b, body)];
         let raw = self.raw_stream(b, body, dict)?;
+        if !self.spend(256 + raw.len()) {
+            return None;
+        }
         let w: Vec<usize> = lex::array(lex::get(dict, b"W")?)
             .filter_map(|x| Some(lex::uint(x, 0)?.0.min(8)))
             .collect();
@@ -390,8 +409,9 @@ impl<'a> Doc<'a> {
         if !up {
             crate::span!(6);
             t.clear();
-            self.filter(dict, raw, &mut t, NONE, None)?;
+            self.filter(dict, raw, &mut t, BIG, None)?;
         }
+        self.spend(t.len());
         if width <= 8 {
             // A whole row fits one integer: no loops over bytes.
             let (stride, tag) = (width + up as usize, up as usize);
@@ -462,7 +482,7 @@ impl<'a> Doc<'a> {
         }
         {
             crate::span!(6);
-            inflate(raw, t, NONE, None);
+            inflate(raw, t, BIG, None);
         }
         t.len() % (width + 1) == 0 && t.iter().step_by(width + 1).all(|&c| c == 0 || c == 2)
     }
@@ -473,9 +493,10 @@ impl<'a> Doc<'a> {
         self.xref.clear();
         self.stms = Slots::default();
         self.crypt = None;
-        let (mut i, mut stms, mut catalog) = (0, Vec::new(), 0);
-        while let Some(p) = lex::find(b, b"obj", i) {
-            i = p + 3;
+        let (mut stms, mut catalog) = (Vec::new(), 0);
+        let mut next = lex::find(b, b"obj", 0);
+        while let Some(p) = next {
+            next = lex::find(b, b"obj", p + 3);
             if p >= 3 && &b[p - 3..p] == b"end" {
                 continue;
             }
@@ -498,8 +519,9 @@ impl<'a> Doc<'a> {
                 self.xref.resize(n + 1, 0);
             }
             self.xref[n] = IN_FILE | s as u64; // later definitions win
-            let body = lex::ws(b, p + 3);
-            match lex::get(&b[body..], b"Type").and_then(lex::name) {
+            // Only up to the next object, or unclosed ones cost O(n^2).
+            let body = &b[p + 3..next.unwrap_or(b.len())];
+            match lex::get(body, b"Type").and_then(lex::name) {
                 Some(b"ObjStm") => stms.push(n as u32),
                 Some(b"Catalog") => catalog = n as u32,
                 _ => {}
@@ -508,7 +530,8 @@ impl<'a> Doc<'a> {
         let mut t = 0;
         while let Some(p) = lex::find(b, b"trailer", t) {
             t = p + 7;
-            self.note_trailer(&b[lex::ws(b, t)..]);
+            let e = lex::find(b, b"trailer", t).unwrap_or(b.len());
+            self.note_trailer(&b[t..e]);
         }
         let _ = self.setup_crypt();
         for s in stms {
@@ -553,16 +576,16 @@ impl<'a> Doc<'a> {
     }
 
     fn open_stm(&self, num: u32) -> Option<ObjStm> {
-        // Opening a stream must never need another object stream: a hostile
-        // file could make it wait for itself.
-        let in_file = |n: u32| self.entry(n as usize) & IN_FILE != 0;
-        if !in_file(num)
-            || lex::dict(self.obj(num)).any(|(k, v)| {
-                k != b"Extends" && lex::reference(v, 0).is_some_and(|r| !in_file(r.0))
-            })
-        {
-            return None;
-        }
+        // Opening a stream must never need another object stream, however
+        // indirectly: a hostile file could make it recurse for ever. While the
+        // flag is up, `obj` answers null for anything inside object streams.
+        OPENING.set(true);
+        let r = self.open_stm_inner(num);
+        OPENING.set(false);
+        r
+    }
+
+    fn open_stm_inner(&self, num: u32) -> Option<ObjStm> {
         crate::span!(2);
         let mut data = Vec::new();
         let dict = self.stream(num, &mut data, NONE)?;
@@ -593,7 +616,7 @@ impl<'a> Doc<'a> {
                 }
             };
         }
-        if e & IN_STM == 0 {
+        if e & IN_STM == 0 || OPENING.get() {
             return NULL;
         }
         let id = (e >> 32 & 0x3fff_ffff) as usize;
@@ -658,9 +681,18 @@ impl<'a> Doc<'a> {
         max: usize,
         sink: Option<&mut Sink>,
     ) -> Option<&[u8]> {
+        if !self.spend(256) {
+            return None; // before the work: finding the end may cost a lot
+        }
         let b = self.obj(num);
         let dict = &b[..lex::skip(b, 0)];
         let raw = self.raw_stream(b, 0, dict)?;
+        if !self.spend(4 * dict.len() + raw.len()) {
+            return None;
+        }
+        // A sink takes the text away as it comes, so any length is fine.
+        let max = if sink.is_some() { max } else { max.min(BIG) };
+        let from = out.len();
         match &self.crypt {
             Some(c) => {
                 // Who wants only the start gets only that much decrypted. Real
@@ -671,6 +703,7 @@ impl<'a> Doc<'a> {
             }
             None => self.filter(dict, raw, out, max, sink),
         };
+        self.spend(out.len().saturating_sub(from));
         Some(dict)
     }
 
@@ -682,13 +715,37 @@ impl<'a> Doc<'a> {
         g.map_or(0, |g| g.0 as u32)
     }
 
-    fn filter(
+    /// The data of a picture, decoded up to an image codec, if there is one:
+    /// (dictionary, data, name and parameters of that codec).
+    pub(crate) fn picture(&self, num: u32) -> Option<(&[u8], Vec<u8>, Option<(Vec<u8>, Vec<u8>)>)> {
+        if !self.spend(256) {
+            return None;
+        }
+        let b = self.obj(num);
+        let dict = &b[..lex::skip(b, 0)];
+        let raw = self.raw_stream(b, 0, dict)?;
+        if !self.spend(raw.len()) {
+            return None;
+        }
+        let (mut out, mut codec) = (Vec::new(), None);
+        let plain = self.crypt.as_ref().map(|c| c.decrypt(num, self.generation(num), raw));
+        self.filter_to(dict, plain.as_deref().unwrap_or(raw), &mut out, BIG, None, Some(&mut codec))?;
+        self.spend(out.len());
+        Some((dict, out, codec))
+    }
+
+    fn filter(&self, dict: &[u8], raw: &[u8], out: &mut Vec<u8>, max: usize, sink: Option<&mut Sink>) -> Option<()> {
+        self.filter_to(dict, raw, out, max, sink, None)
+    }
+
+    fn filter_to(
         &self,
         dict: &[u8],
         raw: &[u8],
         out: &mut Vec<u8>,
         max: usize,
         sink: Option<&mut Sink>,
+        codec: Option<&mut Option<(Vec<u8>, Vec<u8>)>>,
     ) -> Option<()> {
         let one = |v: Option<&'_ [u8]>| -> Vec<Vec<u8>> {
             let Some(v) = v else { return Vec::new() };
@@ -711,7 +768,7 @@ impl<'a> Doc<'a> {
             return Some(());
         }
         let mut cur = raw.to_vec();
-        for (k, f) in filters.iter().enumerate() {
+        for (k, f) in filters.iter().enumerate().take(16) {
             let mut next = Vec::new();
             let parm = parms.get(k).map_or(&b""[..], |p| p);
             let int = |k: &[u8], d: usize| {
@@ -720,14 +777,18 @@ impl<'a> Doc<'a> {
             };
             match lex::name(f)? {
                 b"FlateDecode" | b"Fl" => {
-                    inflate(&cur, &mut next, NONE, None);
+                    inflate(&cur, &mut next, BIG, None);
                 }
-                b"LZWDecode" | b"LZW" => lzw(&cur, &mut next, int(b"EarlyChange", 1)),
+                b"LZWDecode" | b"LZW" => lzw(&cur, &mut next, int(b"EarlyChange", 1).min(1)),
                 b"ASCIIHexDecode" | b"AHx" => lex::hex(&cur, &mut next),
                 b"ASCII85Decode" | b"A85" => a85(&cur, &mut next),
                 b"RunLengthDecode" | b"RL" => runlength(&cur, &mut next),
                 b"Crypt" => next = cur,
-                _ => return None, // image codecs carry no text
+                name => {
+                    // Image codecs carry no text.
+                    *codec? = Some((name.to_vec(), parm.to_vec()));
+                    break;
+                }
             }
             let pred = int(b"Predictor", 1);
             if pred >= 2 {
@@ -742,6 +803,17 @@ impl<'a> Doc<'a> {
     }
 
     /// All pages in order, with inherited resources applied.
+    /// The pages with their object numbers.
+    pub(crate) fn numbered_pages(&self) -> Vec<(u32, Page<'_>)> {
+        self.pages_from(|n, p| (n, p))
+    }
+    /// The catalog.
+    pub(crate) fn root(&self) -> &[u8] {
+        self.obj(self.root)
+    }
+    pub(crate) fn encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
     pub fn pages(&self) -> Vec<Page<'_>> {
         self.pages_from(|_, p| p)
     }
@@ -763,15 +835,23 @@ impl<'a> Doc<'a> {
             *w |= 1 << (n % 64);
             let d = self.obj(n);
             let (mut kids, mut res) = (None, inherited);
+            let mut cost = 256;
             for (k, v) in lex::dict(d) {
+                cost += v.len();
                 match k {
                     b"Kids" => kids = Some(self.resolve(v)),
                     b"Resources" => res = self.resolve(v),
                     _ => {}
                 }
             }
+            if !self.spend(cost) {
+                return out;
+            }
             match kids {
                 Some(k) => {
+                    if !self.spend(8 * lex::skip(k, 0)) {
+                        return out;
+                    }
                     let at = stack.len();
                     stack.extend(lex::array(k).filter_map(|x| Some((lex::reference(x, 0)?.0, res))));
                     stack[at..].reverse();
@@ -813,6 +893,9 @@ impl<'a> Doc<'a> {
                 out.push(leaf);
                 continue;
             };
+            if !self.spend(8 * lex::skip(k, 0)) {
+                return out;
+            }
             let at = stack.len();
             stack.extend(lex::array(k).filter_map(|x| {
                 Some((Leaf { num: lex::reference(x, 0)?.0, inherited: res }, false))
@@ -827,7 +910,9 @@ impl<'a> Doc<'a> {
     /// (/Kids, resources in force, /Count) of a page-tree node.
     fn node<'s>(&'s self, l: Leaf<'s>) -> (Option<&'s [u8]>, &'s [u8], Option<usize>) {
         let (mut kids, mut res, mut count) = (None, l.inherited, None);
+        let mut cost = 256;
         for (k, v) in lex::dict(self.obj(l.num)) {
+            cost += v.len();
             match k {
                 b"Kids" => kids = Some(self.resolve(v)),
                 b"Resources" => res = self.resolve(v),
@@ -835,10 +920,14 @@ impl<'a> Doc<'a> {
                 _ => {}
             }
         }
+        self.spend(cost);
         (kids, res, count)
     }
 
     pub(crate) fn look<'s>(&'s self, l: Leaf<'s>) -> Node<'s> {
+        if !self.spend(256) {
+            return Node::Page(Page { dict: b"<<>>", resources: b"<<>>" }); // it counts, but is not read
+        }
         let dict = self.obj(l.num);
         match self.node(l) {
             (Some(_), ..) => Node::Tree,
@@ -985,6 +1074,7 @@ fn obj_header(b: &[u8], at: usize) -> Option<(u32, usize)> {
 }
 
 fn unpredict(d: &mut Vec<u8>, pred: usize, row: usize, bpp: usize) {
+    let row = row.min(d.len()); // a longer row is never complete anyway
     if row == 0 {
         return;
     }
@@ -1027,6 +1117,9 @@ fn lzw(src: &[u8], out: &mut Vec<u8>, early: usize) {
     let (mut acc, mut nb, mut w) = (0u32, 0, 9);
     let mut prev: Option<(u32, u32)> = None;
     for &b in src {
+        if out.len() > BIG {
+            return;
+        }
         acc = acc << 8 | b as u32;
         nb += 8;
         if nb < w {
@@ -1096,7 +1189,7 @@ fn a85(src: &[u8], out: &mut Vec<u8>) {
 
 fn runlength(src: &[u8], out: &mut Vec<u8>) {
     let mut i = 0;
-    while i < src.len() && src[i] != 128 {
+    while i < src.len() && src[i] != 128 && out.len() <= BIG {
         let n = src[i] as usize;
         if n < 128 {
             let e = (i + 2 + n).min(src.len());

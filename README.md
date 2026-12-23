@@ -36,6 +36,8 @@ cargo build --release
 target/release/blitzpdf file.pdf > file.txt     # pages are separated by form feeds
 target/release/blitzpdf file.pdf -t 1           # use one thread
 target/release/blitzpdf file.pdf --bench 20     # best and median time in ms
+target/release/blitzpdf file.pdf --tables       # tables, tab-separated, with their captions
+target/release/blitzpdf file.pdf --images out/  # pictures as JPEG, JPEG 2000, PNG or TIFF files
 ```
 
 On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`. It works, but takes about 2 to 3 times as long.
@@ -54,6 +56,9 @@ for page in doc.text.split('\x0c') {
     println!("{page}");
 }
 ```
+
+For more than the text, `blitzpdf::layout::layout` gives every character with its place, size, font and colour, and the lines,
+boxes, pictures, links, bookmarks and structure tags of each page. `blitzpdf::table::all` turns that into tables with rows and cells.
 
 Your own project must switch on the fast code, or it runs 2 to 3 times slower: put this into its `.cargo/config.toml`.
 
@@ -114,7 +119,8 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 | AES-256 encryption, files that need a password | Not supported yet |
 | Chinese, Japanese, Korean | Only fonts that carry their own text mapping |
 | Vertical text, Arabic and Hebrew order | Not handled yet |
-| Tables, headings, Markdown | Plain text only |
+| Tables | Only those with a caption ("Table 3 ..."), in English |
+| Headings, Markdown | Not produced |
 | ARM, macOS, Windows | Not tested. Windows does not build |
 
 See [ROADMAP.md](ROADMAP.md) for what comes next.

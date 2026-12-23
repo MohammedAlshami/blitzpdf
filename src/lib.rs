@@ -5,10 +5,16 @@ pub mod prof;
 mod crypt;
 mod doc;
 mod font;
+pub mod image;
 mod inflate;
 mod interp;
+pub mod layout;
 mod lex;
+pub mod nav;
+pub mod outline;
+mod shape;
 mod simd;
+pub mod table;
 mod tables;
 
 pub use doc::Doc;

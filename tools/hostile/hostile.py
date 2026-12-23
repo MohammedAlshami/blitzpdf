@@ -16,7 +16,7 @@ def pdf(npages=300,mode="table",pred=None,count=None,nest=False,eol=b" \n",break
     st={}
     for i,k in enumerate(pg):
         o[k]=b"<</Type/Page/Parent 2 0 R/Contents %d 0 R>>"%(k+1)
-        c=zlib.compress(b"BT /F1 12 Tf 10 %d Td (page number %d) Tj ET "%(i,i)*(1 if i%50 else 400)); st[k+1]=c
+        c=zlib.compress(b"".join(b"BT /F1 12 Tf 10 %d Td (page number %d) Tj ET "%(i+20*j,i) for j in range(1 if i%50 else 400))); st[k+1]=c
     out=bytearray(b"%PDF-1.5\n"); ent={}
     def put(n,body): ent[n]=(1,len(out),0); out.extend(b"%d 0 obj\n"%n+body+b"\nendobj\n")
     def stream(d,c): return b"<<%s/Length %d>>stream\n"%(d,len(c))+c+b"\nendstream"
