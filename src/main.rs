@@ -1,26 +1,7 @@
+mod map;
+
+use map::Map;
 use std::time::Instant;
-
-extern "C" {
-    fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
-}
-
-/// Maps the file read-only. It must not be truncated while we read it.
-fn map(path: &str) -> std::io::Result<&'static [u8]> {
-    use std::os::fd::AsRawFd;
-    let f = std::fs::File::open(path)?;
-    let n = f.metadata()?.len() as usize;
-    if n == 0 {
-        return Ok(&[]);
-    }
-    // SAFETY: fresh private read-only mapping that is never unmapped.
-    unsafe {
-        let p = mmap(std::ptr::null_mut(), n, 1, 2, f.as_raw_fd(), 0);
-        if p as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(std::slice::from_raw_parts(p, n))
-    }
-}
 
 /// `--tables`: every table as tab-separated lines; `--images`: every picture as a file.
 fn parts(path: &str, threads: usize, tables: bool, images: Option<&str>) -> Result<(), String> {
@@ -86,8 +67,10 @@ fn main() {
         return;
     }
     let run = || -> Result<blitzpdf::Text, String> {
-        let data = map(&path).map_err(|e| e.to_string())?;
-        Ok(blitzpdf::extract(data, threads)?)
+        let m = Map::open(&path).map_err(|e| e.to_string())?;
+        let text = blitzpdf::extract(m.data, threads)?;
+        m.whole()?;
+        Ok(text)
     };
     #[cfg(prof)]
     if std::env::var_os("BLITZ_SAMPLE").is_some() {
@@ -114,9 +97,11 @@ fn main() {
     // SAFETY: descriptor 1 is not used by anything else in this program, and
     // `ManuallyDrop` keeps it open.
     let mut out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
-    let done = map(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|d| blitzpdf::extract_to(d, threads, &mut *out).map_err(|e| e.to_string()));
+    let done = Map::open(&path).map_err(|e| e.to_string()).and_then(|m| {
+        let done = blitzpdf::extract_to(m.data, threads, &mut *out).map_err(|e| e.to_string());
+        m.whole()?; // the better explanation if both went wrong
+        done
+    });
     match done {
         Ok(_) => {}
         Err(e) => {
