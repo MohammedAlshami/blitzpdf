@@ -38,6 +38,7 @@ target/release/blitzpdf file.pdf -t 1           # use one thread
 target/release/blitzpdf file.pdf --bench 20     # best and median time in ms
 target/release/blitzpdf file.pdf --tables       # tables, tab-separated, with their captions
 target/release/blitzpdf file.pdf --images out/  # pictures as JPEG, JPEG 2000, PNG or TIFF files
+target/release/blitzpdf --batch out/ *.pdf       # many files at once, one .txt each
 ```
 
 On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`. It works, but takes about 2 to 3 times as long.
