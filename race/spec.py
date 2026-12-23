@@ -65,8 +65,12 @@ t("contents-split-array","abcd",P(b"",contents=b"[10 0 R 11 0 R]",more=C(B+b"[(a
 t("contents-split-op","ab",P(b"",contents=b"[10 0 R 11 0 R]",more=C(B+b"(ab)",b"Tj ET")))
 t("contents-indirect-array","ab",P(b"",contents=b"13 0 R",more={**C(B+b"(ab)",b"Tj ET"),13:b"[10 0 R 11 0 R]"}))
 t("contents-missing-piece","ab",P(b"",contents=b"[99 0 R 10 0 R]",more=C(B+b"(ab)Tj ET")))
-o=page(b""); o[3]=b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>"; o[6]=o[3].replace(b">>",b"/Contents 7 0 R/Resources<</Font<</F1 5 0 R>>>>>>"); o[7]=st(B+b"(ab) Tj ET"); o[2]=b"<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>"
+o=page(b""); o[3]=b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 999 999]>>"; o[6]=o[3].replace(b">>",b"/Contents 7 0 R/Resources<</Font<</F1 5 0 R>>>>>>"); o[7]=st(B+b"(ab) Tj ET"); o[2]=b"<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>"
 t("contents-missing","|ab",build(o)[0])
+# --- what is not seen
+t("off-page","ab",P(B+b"(ab) Tj ET BT /F1 12 Tf -500 700 Td (left) Tj ET BT /F1 12 Tf 72 -500 Td [(below)] TJ ET"))
+t("off-page-edge","ab cd",P(b"BT /F1 12 Tf 72 700 Td (ab) Tj 530 0 Td (cd) Tj ET"))
+t("form-bbox","ab",P(b"/X Do",res=b"<</Font<</F1 5 0 R>>/XObject<</X 6 0 R>>>>",more={6:st(B+b"(ab) Tj ET BT /F1 12 Tf 72 100 Td (cut) Tj ET",b"/Type/XObject/Subtype/Form/BBox[0 600 300 800]")}))
 # --- fonts from elsewhere
 G=b"<</Font<</F1 5 0 R>>/ExtGState<</G 6 0 R>>>>"
 t("gs-font","ab",P(b"/G gs BT 72 700 Td (ab) Tj ET",res=G,more={6:b"<</Font[5 0 R 12]>>"}))

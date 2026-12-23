@@ -276,6 +276,9 @@ pub struct Interp<'d, 's> {
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Device box outside which text is not seen: the page, narrowed by the
+    /// forms being shown.
+    clip: [f32; 4],
     /// Object numbers of the forms being shown: none is shown inside itself.
     active: Vec<u32>,
     /// Resources of the page, asked for what a form's own do not have.
@@ -442,6 +445,7 @@ impl<'d, 's> Interp<'d, 's> {
             vert: false,
             size: 0.0,
             moved: true,
+            clip: [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
             pending: Vec::new(),
             mats: Vec::new(),
             back: Vec::new(),
@@ -453,6 +457,7 @@ impl<'d, 's> Interp<'d, 's> {
             actual: None,
         };
         let mut cur = Cur::new(p.resources, 0);
+        it.clip_to_page(p.dict);
         if let Some(c) = lex::get(p.dict, b"Contents") {
             crate::span!(4);
             let mut add = |c: &[u8]| {
@@ -918,6 +923,10 @@ impl<'d, 's> Interp<'d, 's> {
                 self.st.ctm = mul(&m, &self.st.ctm);
             }
         }
+        let clip = self.clip;
+        if let Some(b) = doc.get(d, b"BBox") {
+            self.clip_to(b);
+        }
         let mut cur = Cur::new(doc.get(d, b"Resources").unwrap_or(res), depth + 1);
         self.active.push(n);
         doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| self.slide(&mut cur, b, base)));
@@ -928,8 +937,64 @@ impl<'d, 's> Interp<'d, 's> {
         self.pending = pending;
         self.mats = mats;
         self.actual = actual;
+        self.clip = clip;
         self.moved = true;
         self.sc.content.push(buf);
+    }
+
+    /// Text beyond the page's edges is not seen.
+    fn clip_to_page(&mut self, page: &[u8]) {
+        let doc = self.doc;
+        let boxed = |k: &[u8]| crate::layout::inherited(doc, page, k).and_then(|v| crate::layout::rect(doc, v));
+        let Some(media) = boxed(b"MediaBox") else { return };
+        self.narrow(media);
+        if let Some(crop) = boxed(b"CropBox") {
+            self.narrow(crop);
+        }
+    }
+
+    /// Narrows the clip to the box `b` of a form, as it lies on the page.
+    fn clip_to(&mut self, b: &[u8]) {
+        let Some([x0, y0, x1, y1]) = crate::layout::rect(self.doc, self.doc.resolve(b)) else { return };
+        let c = &self.st.ctm;
+        let mut new = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for (x, y) in [(x0, y0), (x0, y1), (x1, y0), (x1, y1)] {
+            let (x, y) = (x * c[0] + y * c[2] + c[4], x * c[1] + y * c[3] + c[5]);
+            new = [new[0].min(x), new[1].min(y), new[2].max(x), new[3].max(y)];
+        }
+        self.narrow(new);
+    }
+
+    fn narrow(&mut self, b: [f32; 4]) {
+        // A flat box is a mistake of the writer, not a wish to see nothing.
+        if b[2] - b[0] > 1.0 && b[3] - b[1] > 1.0 {
+            let o = self.clip;
+            self.clip = [b[0].max(o[0]), b[1].max(o[1]), b[2].min(o[2]), b[3].min(o[3])];
+        }
+    }
+
+    /// Is the pen inside the clip? Asked after every run shown.
+    #[inline(always)]
+    fn inside(&self) -> bool {
+        let ((x, y), c) = (self.device(self.adv), &self.clip);
+        (x >= c[0]) & (x <= c[2]) & (y >= c[1]) & (y <= c[3])
+    }
+
+    /// Takes back the run just shown, from `adv` on, if it lies wholly outside
+    /// the clip. The pen stays where it went.
+    #[cold]
+    fn unsee(&mut self, adv: f32, u: Undo) -> bool {
+        let c = self.clip;
+        let ((x0, y0), (x1, y1), m) = (self.device(adv), self.device(self.adv), self.size);
+        if x0.max(x1) + m >= c[0] && x0.min(x1) - m <= c[2] && y0.max(y1) + m >= c[1] && y0.min(y1) - m <= c[3] {
+            return false;
+        }
+        let pen = (self.adv, self.tail);
+        self.rollback(u);
+        self.note_end(); // where the text that is seen ends
+        (self.adv, self.tail) = pen;
+        self.moved = true;
+        true
     }
 
     #[inline(always)]
@@ -1205,8 +1270,11 @@ impl<'d, 's> Interp<'d, 's> {
         self.advance(&r, 0.0, 0.0);
         let k = if b[j] == b'T' { j } else { lex::ws(&b[..end], j) };
         if b[k] == b'T' && b[k + 1] == b'j' {
-            if let Some(last) = over {
-                self.drop_copy(last, undo.len);
+            let len = undo.len;
+            if self.inside() || !self.unsee(undo.pen.0, undo) {
+                if let Some(last) = over {
+                    self.drop_copy(last, len);
+                }
             }
             return k + 2;
         }
@@ -1221,10 +1289,14 @@ impl<'d, 's> Interp<'d, 's> {
                 self.st.tw = num_back(b, &mut p);
             }
             self.next_line(0.0, -self.st.tl);
+            let undo = self.checkpoint();
             self.separate();
             let mut r = self.begin();
             self.glyphs(f, b, i, end, &mut r);
             self.advance(&r, 0.0, 0.0);
+            if !self.inside() {
+                self.unsee(0.0, undo);
+            }
             return k + 1;
         }
         j
@@ -1307,8 +1379,11 @@ while i < end {
         self.moved |= gap != 0.0;
         let k = if b[i] == b'T' { i } else { lex::ws(&b[..end], i) };
         if b[k] == b'T' && b[k + 1] == b'J' {
-            if let Some(last) = over {
-                self.drop_copy(last, undo.len);
+            let len = undo.len;
+            if self.inside() || !self.unsee(undo.pen.0, undo) {
+                if let Some(last) = over {
+                    self.drop_copy(last, len);
+                }
             }
             return k + 2;
         }

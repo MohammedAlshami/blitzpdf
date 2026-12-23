@@ -237,7 +237,7 @@ fn describe(doc: &Doc, d: &[u8]) -> FontInfo {
 }
 
 /// The attribute of a page, or of the nearest node above that has it.
-fn inherited<'d>(doc: &'d Doc<'d>, mut d: &'d [u8], key: &[u8]) -> Option<&'d [u8]> {
+pub(crate) fn inherited<'d>(doc: &'d Doc<'d>, mut d: &'d [u8], key: &[u8]) -> Option<&'d [u8]> {
     for _ in 0..32 {
         if let Some(v) = doc.get(d, key).filter(|v| !v.starts_with(b"null")) {
             return Some(v);
