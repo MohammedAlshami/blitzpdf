@@ -263,6 +263,8 @@ pub struct Interp<'d, 's> {
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Object numbers of the forms being shown: none is shown inside itself.
+    active: Vec<u32>,
     /// Resources of the page, asked for what a form's own do not have.
     page_res: &'d [u8],
     /// Stands in for fonts that are nowhere to be found.
@@ -392,6 +394,7 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            active: Vec::new(),
             page_res: p.resources,
             stand_in: std::ptr::null(),
             at: (f32::MAX, 0.0),
@@ -863,6 +866,9 @@ impl<'d, 's> Interp<'d, 's> {
         let doc = self.doc;
         let Some(x) = self.find(res, b"XObject", name).or_else(|| self.find_hard(res, b"XObject", name)) else { return };
         let Some((n, _)) = lex::reference(x, 0) else { return };
+        if self.active.contains(&n) {
+            return;
+        }
         let d = doc.obj(n);
         match lex::get(d, b"Subtype") {
             Some(s) if lex::name(s) == Some(b"Form") => {}
@@ -887,8 +893,10 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         let mut cur = Cur::new(doc.get(d, b"Resources").unwrap_or(res), depth + 1);
+        self.active.push(n);
         doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| self.slide(&mut cur, b, base)));
         self.run(&mut buf, &mut cur, true);
+        self.active.pop();
         self.note_end();
         (self.st, self.tm, self.tlm, self.adv) = (st, tm, tlm, adv);
         self.pending = pending;
