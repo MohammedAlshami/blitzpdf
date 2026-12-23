@@ -273,6 +273,11 @@ fn num_back_scalar(b: &[u8], i: &mut usize) -> f32 {
         p -= 1;
     }
     *i = p;
+    if digits > 18 {
+        // More than `v` holds: some producers write 20 and more.
+        let mut at = p;
+        return num_fwd(b, &mut at);
+    }
     r
 }
 
@@ -294,12 +299,17 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         *i = p + len;
         return f32::from_bits((v as i32 as f32).to_bits() ^ (neg as u32) << 31);
     }
-    let (mut p, mut v, mut frac, mut dot) = (p, 0u64, 0usize, false);
+    let (mut p, mut v, mut frac, mut dot, mut over) = (p, 0u64, 0usize, false, 0);
     loop {
         let d = b[p].wrapping_sub(b'0');
         if d < 10 {
-            v = v.wrapping_mul(10).wrapping_add(d as u64);
-            frac += dot as usize;
+            // Digits beyond what `v` holds only count for the size.
+            if v < 100_000_000_000_000_000 {
+                v = v * 10 + d as u64;
+                frac += dot as usize;
+            } else {
+                over += !dot as i32;
+            }
         } else if b[p] == b'.' && !dot {
             dot = true;
         } else {
@@ -308,7 +318,13 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         p += 1;
     }
     *i = p.max(*i + 1);
-    let r = v as f32 * INV10[frac.min(19)];
+    let mut r = match INV10.get(frac) {
+        Some(s) => v as f32 * s,
+        None => v as f32 / 10f32.powi(frac.min(99) as i32),
+    };
+    if over > 0 {
+        r *= 10f32.powi(over);
+    }
     if neg { -r } else { r }
 }
 
@@ -351,6 +367,19 @@ mod tests {
                 let p = b.as_ptr().add(1);
                 assert_eq!(hits(p), hits_scalar(p), "{b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn long_numbers() {
+        for t in ["558.31159999999999854", "-311.89999999999997726", "172.91329999999999245", "0.00000000000000000000005", "-99999999999999999999999", "7.00000000000000000000001"] {
+            let want: f32 = t.parse().unwrap();
+            let b = [&[b' '; FRONT][..], t.as_bytes(), &[b' '; 64]].concat();
+            let (mut i, mut j) = (FRONT, FRONT + t.len());
+            for got in [num_fwd(&b, &mut i), num_back(&b, &mut j)] {
+                assert!((got - want).abs() <= want.abs() * 1e-6, "{t}: {got}");
+            }
+            assert_eq!((i, j), (FRONT + t.len(), FRONT), "{t}");
         }
     }
 
