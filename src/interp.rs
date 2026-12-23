@@ -128,6 +128,85 @@ fn skip_groups(b: &[u8], at: usize, end: usize) -> (usize, usize) {
     (safe, end)
 }
 
+/// `i` is just past `BI`: where the inline image ends (just past `EI`), or `end`
+/// if that cannot be told yet.
+#[inline(never)]
+fn image_end(b: &[u8], mut i: usize, end: usize, last: bool) -> usize {
+    let b = &b[..end];
+    let (mut bits, mut comps, mut size, mut raw) = (8, 0, [0usize; 2], true);
+    let mut k = loop {
+        i = lex::ws(b, i);
+        if b.get(i) != Some(&b'/') {
+            let id = if b[i..].starts_with(b"ID") { Some(i) } else { lex::find(b, b"ID", i) };
+            break id.map_or(end, |k| k + 3);
+        }
+        let e = lex::token_end(b, i + 1);
+        let key = &b[i + 1..e];
+        let at = lex::ws(b, e);
+        i = lex::skip(b, at);
+        let v = &b[at.min(i)..i];
+        let int = || lex::uint(v, 0).map_or(0, |x| x.0);
+        match key {
+            b"W" | b"Width" => size[0] = int(),
+            b"H" | b"Height" => size[1] = int(),
+            b"BPC" | b"BitsPerComponent" => bits = int().min(64),
+            b"IM" | b"ImageMask" if v == b"true" => (bits, comps) = (1, 1),
+            b"F" | b"Filter" => raw = false,
+            b"CS" | b"ColorSpace" => {
+                let first = if v.starts_with(b"[") { lex::array(v).next().unwrap_or(b"") } else { v };
+                comps = match first {
+                    b"/G" | b"/DeviceGray" | b"/CalGray" | b"/I" | b"/Indexed" => 1,
+                    b"/RGB" | b"/DeviceRGB" | b"/CalRGB" | b"/Lab" => 3,
+                    b"/CMYK" | b"/DeviceCMYK" => 4,
+                    _ => 0,
+                };
+            }
+            _ => {}
+        }
+    };
+    let ends = |e: usize| b[e..].starts_with(b"EI") && b.get(e + 2).map_or(true, |&c| !lex::is_reg(c));
+    // Data without a filter has a known length.
+    let row = size[0].checked_mul(comps * bits).map(|n| n.div_ceil(8));
+    if let Some(n) = row.and_then(|r| r.checked_mul(size[1])).filter(|&n| raw && n > 0) {
+        let mut e = k.saturating_add(n);
+        while e < end && lex::is_ws(b[e]) {
+            e += 1;
+        }
+        if e.saturating_add(3) > end && !last {
+            return end;
+        }
+        if e < end && ends(e) {
+            return e + 2;
+        }
+    }
+    let mut second = None; // the first that has white space before it
+    while let Some(e) = lex::find(b, b"EI", k) {
+        k = e + 1;
+        if !ends(e) {
+            continue;
+        }
+        let next = &b[e + 2..end.min(e + 12)];
+        if next.len() < 10 && !last {
+            return end;
+        }
+        // Compressed data may end without white space (`~>EI`), and may have
+        // an EI inside: what follows must look like content.
+        let blank = lex::is_ws(b[e - 1]);
+        let text = next.iter().all(|c| matches!(c, 9 | 10 | 12 | 13 | 32..=126));
+        let op = match next.iter().position(|&c| !lex::is_ws(c)) {
+            Some(p) => p > 0 && matches!(next[p], b'Q' | b'q' | b'B' | b'E' | b'/' | b'0'..=b'9' | b'-' | b'.'),
+            None => true,
+        };
+        if text && (blank || op) {
+            return e + 2;
+        }
+        if blank && second.is_none() {
+            second = Some(e + 2);
+        }
+    }
+    second.unwrap_or(end)
+}
+
 /// One text operator in progress: write cursor and totals over its glyphs.
 /// Lives in registers; `Interp::out` learns about it through `sync`.
 struct Run {
@@ -137,12 +216,41 @@ struct Run {
     sp: i32,
 }
 
+/// A string or array outside BT..ET: where to go on, and whether that is in
+/// text after all because an operator that shows text follows.
+#[inline(never)]
+fn stray(b: &[u8], at: usize, end: usize) -> (usize, bool) {
+    let array = b[at] == b'[';
+    let b = &b[..end];
+    if array && !matches!(b.get(lex::ws(b, at + 1)), Some(b'(' | b'<')) {
+        return (at + 1, false); // a dash pattern
+    }
+    let i = lex::skip(b, at).max(at + 1);
+    let k = lex::ws(b, i);
+    if k + 2 > end {
+        return (end, false); // the operator may be in the next window
+    }
+    let shows = match b[k] {
+        b'T' => b[k + 1] == if array { b'J' } else { b'j' },
+        c => !array && (c == b'\'' || c == b'"'),
+    };
+    if shows { (at, true) } else { (i, false) }
+}
+
 /// Reusable per-thread buffers.
 #[derive(Default)]
 pub struct Scratch {
     content: Vec<Vec<u8>>,
     fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
     bytes: Vec<u8>,
+}
+
+impl Scratch {
+    /// Must be called before use with another document: fonts are known by
+    /// their object number, which means nothing there.
+    pub fn next_doc(&mut self) {
+        self.fonts.clear();
+    }
 }
 
 pub struct Interp<'d, 's> {
@@ -163,6 +271,12 @@ pub struct Interp<'d, 's> {
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Object numbers of the forms being shown: none is shown inside itself.
+    active: Vec<u32>,
+    /// Resources of the page, asked for what a form's own do not have.
+    page_res: &'d [u8],
+    /// Stands in for fonts that are nowhere to be found.
+    stand_in: *const Font,
     /// Start of the last moved run: device position, offset in `out`.
     at: (f32, f32),
     run_at: usize,
@@ -288,6 +402,9 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            active: Vec::new(),
+            page_res: p.resources,
+            stand_in: std::ptr::null(),
             at: (f32::MAX, 0.0),
             run_at: start,
             out,
@@ -370,6 +487,43 @@ impl<'d, 's> Interp<'d, 's> {
             Some(m) => m.get(name).copied(),
             None => lex::get(self.found[k].dict, name),
         }
+    }
+
+    /// What a plain look-up did not find: the name is spelled with `#xx`
+    /// somewhere, or a form relies on the resources of its page.
+    #[cold]
+    #[inline(never)]
+    fn find_hard(&mut self, res: &'d [u8], kind: &'static [u8], name: &[u8]) -> Option<&'d [u8]> {
+        for res in [res, self.page_res] {
+            if let Some(v) = self.find(res, kind, name) {
+                return Some(v);
+            }
+            let key = (res.as_ptr() as usize, kind);
+            let Some(dict) = self.found.iter().find(|f| f.key == key).map(|f| f.dict) else { continue };
+            if !self.doc.spend(dict.len()) {
+                return None;
+            }
+            if name.contains(&b'#') || dict.contains(&b'#') {
+                if let Some((_, v)) = lex::dict(dict).find(|(k, _)| lex::same_name(k, name)) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// A font under a name that `find` does not know. Every viewer shows the
+    /// text all the same, in Helvetica if need be.
+    #[cold]
+    #[inline(never)]
+    fn other_font(&mut self, res: &'d [u8], name: &[u8]) -> *const Font {
+        if let Some(f) = self.find_hard(res, b"Font", name) {
+            return self.load_font(f);
+        }
+        if self.stand_in.is_null() {
+            self.stand_in = self.load_font(b"<</Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>");
+        }
+        self.stand_in
     }
 
     /// `f` is the value of an entry in a /Font resource dictionary.
@@ -500,8 +654,9 @@ impl<'d, 's> Interp<'d, 's> {
                         i = self.bet_string(b, i, end);
                     }
                     b'[' if in_text => i = self.bet_array(b, i, end),
-                    b'(' => i = lex::skip_string(&b[..end], i),
-                    b'<' => i = lex::skip(&b[..end], i).max(i + 1),
+                    b'(' | b'<' => (i, in_text) = stray(b, i, end),
+                    // Dash patterns are common in drawings, and no text.
+                    b'[' if !matches!(b[i + 1], b'0'..=b'9' | b']') => (i, in_text) = stray(b, i, end),
                     b'%' => {
                         while i < end && b[i] != 10 && b[i] != 13 {
                             i += 1;
@@ -619,8 +774,10 @@ impl<'d, 's> Interp<'d, 's> {
                         continue;
                     }
                     let n = name_back(b, p);
-                    let f = self.find(res, b"Font", n);
-                    self.st.font = f.map_or(std::ptr::null(), |f| self.load_font(f));
+                    self.st.font = match self.find(res, b"Font", n) {
+                        Some(f) => self.load_font(f),
+                        None => self.other_font(res, n),
+                    };
                     *slot = (q, self.st.font);
                 }
                 TC => self.st.tc = num_back(b, &mut p),
@@ -640,20 +797,7 @@ impl<'d, 's> Interp<'d, 's> {
                 }
                 BI => {
                     // Inline image: binary data up to a free-standing EI.
-                    let mut k = lex::find(&b[..end], b"ID", i).map_or(end, |k| k + 3);
-                    loop {
-                        match lex::find(&b[..end], b"EI", k) {
-                            Some(e) if lex::is_ws(b[e - 1]) && !lex::is_reg(b[e + 2]) => {
-                                i = e + 2;
-                                break;
-                            }
-                            Some(e) => k = e + 1,
-                            None => {
-                                i = end;
-                                break;
-                            }
-                        }
-                    }
+                    i = image_end(b, i, end, LAST);
                     if !LAST && i >= safe {
                         i = at;
                         break;
@@ -728,8 +872,11 @@ impl<'d, 's> Interp<'d, 's> {
     fn form(&mut self, res: &'d [u8], name: &[u8], depth: usize) {
         self.note_end();
         let doc = self.doc;
-        let Some(x) = self.find(res, b"XObject", name) else { return };
+        let Some(x) = self.find(res, b"XObject", name).or_else(|| self.find_hard(res, b"XObject", name)) else { return };
         let Some((n, _)) = lex::reference(x, 0) else { return };
+        if self.active.contains(&n) {
+            return;
+        }
         let d = doc.obj(n);
         match lex::get(d, b"Subtype") {
             Some(s) if lex::name(s) == Some(b"Form") => {}
@@ -754,8 +901,10 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         let mut cur = Cur::new(doc.get(d, b"Resources").unwrap_or(res), depth + 1);
+        self.active.push(n);
         doc.stream_to(n, &mut buf, usize::MAX, Some(&mut |b, base| self.slide(&mut cur, b, base)));
         self.run(&mut buf, &mut cur, true);
+        self.active.pop();
         self.note_end();
         (self.st, self.tm, self.tlm, self.adv) = (st, tm, tlm, adv);
         self.pending = pending;
@@ -837,7 +986,7 @@ impl<'d, 's> Interp<'d, 's> {
             return None;
         }
         let (dx, dy) = (x - self.end.0, y - self.end.1);
-        let along = (dx * ux + dy * uy) / len;
+        let along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
         let across = (dy * ux - dx * uy).abs() / len;
         let last = self.out[self.out.len() - 1];
         if across > 0.6 * r || along < -r {

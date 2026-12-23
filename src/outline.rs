@@ -69,7 +69,7 @@ impl Program {
             let mut code = 0u16;
             for x in doc.get(e, b"Differences").into_iter().flat_map(lex::array) {
                 if let Some(n) = lex::name(x) {
-                    names.insert(code, crate::layout::plain_name(n));
+                    names.insert(code, lex::plain_name(n));
                     code = code.wrapping_add(1);
                 } else if let Some(n) = lex::num(doc.resolve(x)) {
                     code = n as u16;

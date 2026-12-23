@@ -417,6 +417,30 @@ impl<'a> Iterator for ArrIter<'a> {
     }
 }
 
+/// A name with its `#xx` escapes resolved.
+pub fn plain_name(n: &[u8]) -> Vec<u8> {
+    let (mut out, mut i) = (Vec::with_capacity(n.len()), 0);
+    while i < n.len() {
+        let hex = |k: usize| n.get(k).and_then(|&c| (c as char).to_digit(16));
+        match (n[i], hex(i + 1), hex(i + 2)) {
+            (b'#', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+/// Are these two spellings of one name?
+#[inline]
+pub fn same_name(a: &[u8], b: &[u8]) -> bool {
+    a == b || (a.contains(&b'#') || b.contains(&b'#')) && plain_name(a) == plain_name(b)
+}
+
 /// Name without its slash.
 pub fn name(b: &[u8]) -> Option<&[u8]> {
     let i = ws(b, 0);

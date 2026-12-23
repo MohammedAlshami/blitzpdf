@@ -149,6 +149,9 @@ pub struct Doc<'a> {
     may_lazy: bool,
     /// Object numbers are below this.
     count: usize,
+    /// Entry for a free object of the section being read (its number).
+    free: u64,
+    hybrid: bool,
     /// The lazy index has a malformed row or a wrong offset.
     broken: AtomicBool,
     /// Two tag bits, then either a file offset or (object stream << 32 | index).
@@ -204,6 +207,8 @@ impl<'a> Doc<'a> {
             lazy: None,
             may_lazy: lazy,
             count: 0,
+            free: 0,
+            hybrid: false,
             broken: AtomicBool::new(false),
             xref: Vec::new(),
             stms: Slots::default(),
@@ -242,6 +247,13 @@ impl<'a> Doc<'a> {
     /// The lazy index did not keep its promise: load again without.
     pub(crate) fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+    pub(crate) fn is_repaired(&self) -> bool {
+        self.repaired
     }
 
     /// Index entry of object `n`, 0 if there is none.
@@ -295,11 +307,14 @@ impl<'a> Doc<'a> {
         let mut seen = Vec::new();
         while !seen.contains(&next) && next < self.data.len() {
             seen.push(next);
+            self.free = seen.len() as u64;
             let i = lex::ws(self.data, next);
             let tr = if self.data[i..].starts_with(b"xref") {
                 let t = self.xref_table(i + 4)?;
                 if let Some((h, _)) = lex::get(t, b"XRefStm").and_then(|b| lex::uint(b, 0)) {
+                    self.hybrid = true;
                     self.xref_stream(h);
+                    self.hybrid = false;
                 }
                 t
             } else {
@@ -329,7 +344,7 @@ impl<'a> Doc<'a> {
         if n >= self.xref.len() {
             self.grow(n.saturating_add(1));
         }
-        if let Some(e) = self.xref.get_mut(n).filter(|e| **e == 0) {
+        if let Some(e) = self.xref.get_mut(n).filter(|e| **e == 0 || self.hybrid && **e == self.free) {
             *e = v;
         }
     }
@@ -378,7 +393,7 @@ impl<'a> Doc<'a> {
             // Entries in the exact 20-byte form the standard asks for.
             while k < n {
                 let Some((v, free)) = b.get(i..i + 20).and_then(|e| entry20(e.try_into().unwrap())) else { break };
-                self.set(first.saturating_add(k), if free { 1 } else { IN_FILE | v });
+                self.set(first.saturating_add(k), if free { self.free } else { IN_FILE | v });
                 i += 20;
                 k += 1;
             }
@@ -388,7 +403,7 @@ impl<'a> Doc<'a> {
                 let j = lex::ws(b, j);
                 match b.get(j)? {
                     b'n' => self.set(first.saturating_add(k), IN_FILE | off as u64),
-                    b'f' => self.set(first.saturating_add(k), 1), // free, but known
+                    b'f' => self.set(first.saturating_add(k), self.free), // free, but known
                     _ => return None,
                 }
                 i = j + 1;
@@ -560,7 +575,19 @@ impl<'a> Doc<'a> {
         for s in stms {
             if let Some(o) = self.open_stm(s) {
                 for (k, (n, off)) in o.pairs().enumerate() {
-                    self.set(n as usize, IN_STM | (s as u64) << 32 | k as u64);
+                    // Where in the file the definition known so far is.
+                    let place = |e: u64| match e >> 62 {
+                        1 => e & (IN_FILE - 1),
+                        2 => self.entry((e >> 32 & 0x3fff_ffff) as usize) & (IN_FILE - 1),
+                        _ => 0,
+                    };
+                    let v = IN_STM | (s as u64) << 32 | k as u64;
+                    let old = self.entry(n as usize);
+                    if old == 0 {
+                        self.set(n as usize, v);
+                    } else if place(old) < place(v) && n != s {
+                        self.xref[n as usize] = v;
+                    }
                     let ty = lex::get(&o.data[off..], b"Type");
                     if ty.and_then(lex::name) == Some(b"Catalog") {
                         catalog = n;
@@ -617,10 +644,8 @@ impl<'a> Doc<'a> {
                 Some((n, body)) if n == num => &self.data[body..],
                 _ => {
                     // A wrong offset casts doubt on the rows nobody looked
-                    // at, too. (Without a lazy index nobody reads the flag.)
-                    if self.lazy.is_some() {
-                        self.broken.store(true, Ordering::Relaxed);
-                    }
+                    // at, too.
+                    self.broken.store(true, Ordering::Relaxed);
                     NULL
                 }
             };
@@ -657,6 +682,10 @@ impl<'a> Doc<'a> {
             return None;
         }
         s += 6;
+        let blanks = b[s..].iter().take_while(|&&c| c == b' ').count();
+        if matches!(b.get(s + blanks), Some(10 | 13)) {
+            s += blanks;
+        }
         if b.get(s) == Some(&13) {
             s += 1;
         }
@@ -809,6 +838,9 @@ impl<'a> Doc<'a> {
                 let v = lex::get(parm, k).and_then(|b| lex::uint(b, 0));
                 v.map_or(d, |x| x.0)
             };
+            if f == b"null" {
+                continue;
+            }
             match lex::name(f)? {
                 b"FlateDecode" | b"Fl" => {
                     inflate(&cur, &mut next, BIG, None);

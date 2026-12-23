@@ -215,28 +215,9 @@ impl Fonts {
     }
 }
 
-/// A name with its `#xx` escapes resolved.
-pub(crate) fn plain_name(n: &[u8]) -> Vec<u8> {
-    let (mut out, mut i) = (Vec::with_capacity(n.len()), 0);
-    while i < n.len() {
-        let hex = |k: usize| n.get(k).and_then(|&c| (c as char).to_digit(16));
-        match (n[i], hex(i + 1), hex(i + 2)) {
-            (b'#', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (c, ..) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
 fn describe(doc: &Doc, d: &[u8]) -> FontInfo {
     let name = doc.get(d, b"BaseFont").or_else(|| doc.get(d, b"Name")).and_then(lex::name).unwrap_or(b"");
-    let name = String::from_utf8_lossy(&plain_name(name)).into_owned();
+    let name = String::from_utf8_lossy(&lex::plain_name(name)).into_owned();
     let below = doc.get(d, b"DescendantFonts").and_then(|a| lex::array(a).next()).map(|x| doc.resolve(x));
     let desc = doc.get(below.unwrap_or(d), b"FontDescriptor").unwrap_or(b"");
     let number = |k: &[u8]| doc.get(desc, k).and_then(lex::num).unwrap_or(0.0);
@@ -384,8 +365,8 @@ impl<'d> Res<'d> {
         if let Some(v) = map.get(name) {
             return Some(v);
         }
-        let want = plain_name(name);
-        map.iter().find(|(k, _)| (k.contains(&b'#') || name.contains(&b'#')) && plain_name(k) == want).map(|(_, v)| *v)
+        let want = lex::plain_name(name);
+        map.iter().find(|(k, _)| (k.contains(&b'#') || name.contains(&b'#')) && lex::plain_name(k) == want).map(|(_, v)| *v)
     }
 }
 

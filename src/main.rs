@@ -1,29 +1,79 @@
+#![cfg_attr(not(test), no_main)] // the test harness brings its own
+mod map;
+
+use map::Map;
+use std::ffi::{CStr, OsStr};
+use std::os::unix::ffi::OsStrExt;
 use std::time::Instant;
 
 extern "C" {
-    fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+    fn _exit(code: i32) -> !;
 }
 
-/// Maps the file read-only. It must not be truncated while we read it.
-fn map(path: &str) -> std::io::Result<&'static [u8]> {
-    use std::os::fd::AsRawFd;
-    let f = std::fs::File::open(path)?;
-    let n = f.metadata()?.len() as usize;
-    if n == 0 {
-        return Ok(&[]);
+/// Names for the output files: `a.pdf` becomes `a.txt`. Files that share a name
+/// get their directories in front, and a number if that is not enough.
+fn names(files: &[&OsStr]) -> Vec<String> {
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let stem = |p: &str| match p.len().checked_sub(4).and_then(|k| p.get(k..)) {
+        Some(e) if e.eq_ignore_ascii_case(".pdf") => p[..p.len() - 4].to_string(),
+        _ => p.to_string(),
+    };
+    let base: Vec<String> = files.iter().map(|f| stem(f.rsplit('/').next().unwrap())).collect();
+    let mut count = std::collections::HashMap::new();
+    base.iter().for_each(|b| *count.entry(b.clone()).or_insert(0usize) += 1);
+    let mut used = std::collections::HashSet::new();
+    let name = |(b, f): (&String, &String)| {
+        let dirs = || stem(f.trim_start_matches(['.', '/'])).replace('/', "_");
+        let n = if count[b] == 1 { b.clone() } else { dirs() };
+        (1..).map(|k| if k == 1 { format!("{n}.txt") } else { format!("{n}.{k}.txt") }).find(|n| used.insert(n.clone())).unwrap()
+    };
+    base.iter().zip(&files).map(name).collect()
+}
+
+/// Writes the text of every file into directory `out`; false if any failed.
+fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("{}: {e}", out.display());
+        return false;
     }
-    // SAFETY: fresh private read-only mapping that is never unmapped.
-    unsafe {
-        let p = mmap(std::ptr::null_mut(), n, 1, 2, f.as_raw_fd(), 0);
-        if p as isize == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(std::slice::from_raw_parts(p, n))
+    let names = names(files);
+    use std::os::unix::fs::MetadataExt;
+    let (mut sizes, mut inputs) = (Vec::new(), std::collections::HashSet::new());
+    for f in files {
+        let m = std::fs::metadata(f).ok();
+        sizes.push(m.as_ref().map_or(0, |m| m.len()));
+        inputs.extend(m.map(|m| (m.dev(), m.ino())));
     }
+    let good = std::sync::atomic::AtomicBool::new(true);
+    blitzpdf::extract_many(
+        &sizes,
+        threads,
+        |k| Map::open(files[k]),
+        |k, r| {
+            let cut = std::fs::metadata(files[k]).is_ok_and(|m| m.len() < sizes[k]);
+            let r = r.and_then(|t| {
+                let path = std::path::Path::new(out).join(&names[k]);
+                // Not over an input: it may be mapped at this moment.
+                if std::fs::metadata(&path).is_ok_and(|m| inputs.contains(&(m.dev(), m.ino()))) {
+                    return Err(format!("{} is an input file", path.display()));
+                }
+                let w = std::fs::File::create(&path).and_then(|mut f| t.write_to(&mut f));
+                w.map_err(|e| format!("{}: {e}", path.display()))
+            });
+            let r = if cut { Err("the file was cut short while it was read; text may be missing".to_string()) } else { r };
+            if let Err(e) = r {
+                eprintln!("{}: {e}", files[k].display());
+                good.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    good.into_inner()
 }
 
 /// `--tables`: every table as tab-separated lines; `--images`: every picture as a file.
-fn parts(path: &str, threads: usize, tables: bool, images: Option<&str>) -> Result<(), String> {
+fn parts(path: &OsStr, threads: usize, tables: bool, images: Option<&OsStr>) -> Result<(), String> {
     use std::io::Write;
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let doc = blitzpdf::layout::layout(&data, threads)?;
@@ -54,46 +104,82 @@ fn parts(path: &str, threads: usize, tables: bool, images: Option<&str>) -> Resu
             }
         }
     }
-    Ok(())
+    out.flush().map_err(|e| e.to_string())
 }
 
-fn main() {
+/// The C entry point. std's own one first reads /proc/self/maps, installs signal
+/// handlers and more, which takes as long as the text of a short paper.
+#[cfg_attr(not(test), export_name = "main")]
+#[cfg_attr(test, allow(dead_code))]
+extern "C" fn start(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
+    // SAFETY: the C runtime passes `argc` valid strings that live forever; the
+    // other calls take no memory of ours. As in std, a missing standard stream
+    // becomes /dev/null (1 = F_GETFD, 2 = O_RDWR), or the first file we open
+    // would take its place. `_exit` ends the process: nothing is buffered, and
+    // the kernel frees memory faster than we could.
+    unsafe {
+        for fd in 0..3 {
+            if fcntl(fd, 1) == -1 {
+                open(c"/dev/null".as_ptr(), 2);
+            }
+        }
+        let args = (1..argc.max(1) as usize).map(|i| OsStr::from_bytes(CStr::from_ptr(*argv.add(i)).to_bytes()));
+        _exit(std::panic::catch_unwind(|| real_main(args)).unwrap_or(101))
+    }
+}
+
+fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
     let (mut path, mut threads, mut bench) = (None, 0, 0);
-    let (mut tables, mut images) = (false, None);
-    let mut a = std::env::args().skip(1);
+    let (mut tables, mut images, mut out, mut files) = (false, None, None, Vec::new());
     while let Some(x) = a.next() {
         if x == "--images" {
             images = a.next();
             continue;
         }
-        let mut n = || a.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        match x.as_str() {
+        if x == "--batch" {
+            out = a.next();
+            if out.is_none() {
+                path = None;
+                break;
+            }
+            continue;
+        }
+        let mut n = || a.next().and_then(|v| v.to_str()?.parse().ok()).unwrap_or(0);
+        match x.to_str().unwrap_or("") {
             "--tables" => tables = true,
             "-t" => threads = n(),
             "--bench" => bench = n(),
+            _ if out.is_some() => files.push(x),
             _ => path = Some(x),
         }
     }
+    if let Some(out) = out {
+        files.extend(path); // named before `--batch`
+        return !batch(out, &files, threads) as i32;
+    }
     let Some(path) = path else {
-        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]");
-        std::process::exit(2);
+        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]\n       blitzpdf --batch FOLDER [-t THREADS] FILES.pdf...");
+        return 2;
     };
     if tables || images.is_some() {
-        if let Err(e) = parts(&path, threads, tables, images.as_deref()) {
-            eprintln!("{path}: {e}");
-            std::process::exit(1);
+        if let Err(e) = parts(path, threads, tables, images) {
+            eprintln!("{}: {e}", path.display());
+            return 1;
         }
-        return;
+        return 0;
     }
     let run = || -> Result<blitzpdf::Text, String> {
-        let data = map(&path).map_err(|e| e.to_string())?;
-        Ok(blitzpdf::extract(data, threads)?)
+        let m = Map::open(path).map_err(|e| e.to_string())?;
+        let text = blitzpdf::extract(&m, threads)?;
+        m.whole()?;
+        Ok(text)
     };
     #[cfg(prof)]
     if std::env::var_os("BLITZ_SAMPLE").is_some() {
         blitzpdf::prof::sample::start();
         (0..bench.max(1)).for_each(|_| drop(run()));
-        return blitzpdf::prof::sample::dump();
+        blitzpdf::prof::sample::dump();
+        return 0;
     }
     if bench > 0 {
         let mut t: Vec<f64> = (0..bench)
@@ -107,21 +193,23 @@ fn main() {
             .collect();
         t.sort_by(f64::total_cmp);
         println!("{:.3} {:.3}", t[0], t[t.len() / 2]);
-        return;
+        return 0;
     }
     // `std::io::stdout` would push everything through a line buffer.
     use std::os::fd::FromRawFd;
     // SAFETY: descriptor 1 is not used by anything else in this program, and
     // `ManuallyDrop` keeps it open.
     let mut out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
-    let done = map(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|d| blitzpdf::extract_to(d, threads, &mut *out).map_err(|e| e.to_string()));
+    let done = Map::open(path).map_err(|e| e.to_string()).and_then(|m| {
+        let done = blitzpdf::extract_to(&m, threads, &mut *out).map_err(|e| e.to_string());
+        m.whole()?; // the better explanation if both went wrong
+        done
+    });
     match done {
-        Ok(_) => {}
+        Ok(_) => 0,
         Err(e) => {
-            eprintln!("{path}: {e}");
-            std::process::exit(1);
+            eprintln!("{}: {e}", path.display());
+            1
         }
     }
 }

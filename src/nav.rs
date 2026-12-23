@@ -2,7 +2,7 @@
 //! links, hidden layers and the structure tree of tagged files.
 
 use crate::doc::{Doc, Page};
-use crate::layout::{carry, plain_name, rect, view, Link};
+use crate::layout::{carry, rect, view, Link};
 use crate::lex;
 use std::collections::{HashMap, HashSet};
 
@@ -64,7 +64,7 @@ impl<'d> Nav<'d> {
             readable: !doc.encrypted(),
         };
         if let Some(d) = doc.get(root, b"Dests") {
-            nav.named.extend(lex::dict(d).map(|(k, v)| (plain_name(k), v)));
+            nav.named.extend(lex::dict(d).map(|(k, v)| (lex::plain_name(k), v)));
         }
         if let Some(d) = doc.get(root, b"Names").and_then(|n| doc.get(n, b"Dests")) {
             nav.name_tree(d);
@@ -101,7 +101,7 @@ impl<'d> Nav<'d> {
         for _ in 0..4 {
             v = match v.first()? {
                 b'[' => break,
-                b'/' => self.named.get(&plain_name(lex::name(v)?))?,
+                b'/' => self.named.get(&lex::plain_name(lex::name(v)?))?,
                 b'<' if v.starts_with(b"<<") => self.doc.get(v, b"D")?,
                 _ => self.named.get(&key(v))?,
             };
