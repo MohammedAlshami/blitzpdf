@@ -560,7 +560,19 @@ impl<'a> Doc<'a> {
         for s in stms {
             if let Some(o) = self.open_stm(s) {
                 for (k, (n, off)) in o.pairs().enumerate() {
-                    self.set(n as usize, IN_STM | (s as u64) << 32 | k as u64);
+                    // Where in the file the definition known so far is.
+                    let place = |e: u64| match e >> 62 {
+                        1 => e & (IN_FILE - 1),
+                        2 => self.entry((e >> 32 & 0x3fff_ffff) as usize) & (IN_FILE - 1),
+                        _ => 0,
+                    };
+                    let v = IN_STM | (s as u64) << 32 | k as u64;
+                    let old = self.entry(n as usize);
+                    if old == 0 {
+                        self.set(n as usize, v);
+                    } else if place(old) < place(v) && n != s {
+                        self.xref[n as usize] = v;
+                    }
                     let ty = lex::get(&o.data[off..], b"Type");
                     if ty.and_then(lex::name) == Some(b"Catalog") {
                         catalog = n;
