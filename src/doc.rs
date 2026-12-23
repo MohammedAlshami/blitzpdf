@@ -657,6 +657,10 @@ impl<'a> Doc<'a> {
             return None;
         }
         s += 6;
+        let blanks = b[s..].iter().take_while(|&&c| c == b' ').count();
+        if matches!(b.get(s + blanks), Some(10 | 13)) {
+            s += blanks;
+        }
         if b.get(s) == Some(&13) {
             s += 1;
         }
@@ -809,6 +813,9 @@ impl<'a> Doc<'a> {
                 let v = lex::get(parm, k).and_then(|b| lex::uint(b, 0));
                 v.map_or(d, |x| x.0)
             };
+            if f == b"null" {
+                continue;
+            }
             match lex::name(f)? {
                 b"FlateDecode" | b"Fl" => {
                     inflate(&cur, &mut next, BIG, None);
