@@ -1,7 +1,7 @@
 //! File structure: cross-reference index, lazily opened object streams, stream
 //! decoding and the page list.
 
-use crate::crypt::Crypt;
+use crate::crypt::{self, Crypt, Method};
 use crate::font::Font;
 use crate::inflate::{Inflater, Sink};
 use crate::lex;
@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
     static INF: RefCell<Vec<Box<Inflater>>> = const { RefCell::new(Vec::new()) };
+    /// For decrypted streams: new memory for each would cost page faults.
+    static PLAIN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// This thread is opening an object stream.
     static OPENING: Cell<bool> = const { Cell::new(false) };
 }
@@ -153,8 +155,9 @@ pub struct Doc<'a> {
     xref: Vec<u64>,
     stms: Slots,
     crypt: Option<Crypt>,
-    /// The newest trailer dictionary.
-    trailer: Option<&'a [u8]>,
+    /// /Encrypt and /ID, each from the newest trailer that has it.
+    encrypt: Option<&'a [u8]>,
+    id: Option<&'a [u8]>,
     root: u32,
     repaired: bool,
     fonts: Mutex<HashMap<u32, Arc<OnceLock<Font>>>>,
@@ -205,7 +208,8 @@ impl<'a> Doc<'a> {
             xref: Vec::new(),
             stms: Slots::default(),
             crypt: None,
-            trailer: None,
+            encrypt: None,
+            id: None,
             root: 0,
             repaired: false,
             fonts: Mutex::default(),
@@ -214,7 +218,12 @@ impl<'a> Doc<'a> {
         if d.load_xref().is_some() {
             d.count = d.count.max(d.xref.len());
             d.stms = Slots::new(d.count);
-            d.setup_crypt()?;
+            match d.setup_crypt() {
+                // The index may be to blame.
+                Err(crypt::DAMAGED) if lazy => return Doc::load(data, false),
+                Err(crypt::DAMAGED) => d.repair()?,
+                r => r?,
+            }
         } else {
             d.repair()?;
         }
@@ -297,7 +306,6 @@ impl<'a> Doc<'a> {
                 self.xref_stream(i)?
             };
             self.may_lazy = false;
-            self.trailer = self.trailer.or(Some(tr));
             self.note_trailer(tr);
             match lex::get(tr, b"Prev").and_then(|b| lex::uint(b, 0)) {
                 Some((p, _)) => next = p,
@@ -307,7 +315,9 @@ impl<'a> Doc<'a> {
         (self.root != 0).then_some(())
     }
 
-    fn note_trailer(&mut self, tr: &[u8]) {
+    fn note_trailer(&mut self, tr: &'a [u8]) {
+        self.encrypt = self.encrypt.or_else(|| lex::get(tr, b"Encrypt"));
+        self.id = self.id.or_else(|| lex::get(tr, b"ID"));
         if self.root == 0 {
             if let Some((r, _)) = lex::get(tr, b"Root").and_then(|b| lex::reference(b, 0)) {
                 self.root = r;
@@ -493,7 +503,7 @@ impl<'a> Doc<'a> {
         self.xref.clear();
         self.stms = Slots::default();
         self.crypt = None;
-        let (mut stms, mut catalog) = (Vec::new(), 0);
+        let (mut stms, mut catalog, mut trailers) = (Vec::new(), 0, false);
         let mut next = lex::find(b, b"obj", 0);
         while let Some(p) = next {
             next = lex::find(b, b"obj", p + 3);
@@ -524,14 +534,27 @@ impl<'a> Doc<'a> {
             match lex::get(body, b"Type").and_then(lex::name) {
                 Some(b"ObjStm") => stms.push(n as u32),
                 Some(b"Catalog") => catalog = n as u32,
+                Some(b"XRef") => {
+                    trailers = true;
+                    self.note_trailer(body);
+                }
                 _ => {}
             }
         }
         let mut t = 0;
         while let Some(p) = lex::find(b, b"trailer", t) {
             t = p + 7;
+            trailers = true;
             let e = lex::find(b, b"trailer", t).unwrap_or(b.len());
             self.note_trailer(&b[t..e]);
+        }
+        if !trailers && self.encrypt.is_none() && lex::find(b, b"/Standard", 0).is_some() {
+            // The end of the file is missing, but this must not go unnoticed.
+            self.encrypt = self.xref.iter().filter(|&&e| e & IN_FILE != 0).find_map(|e| {
+                let d = &b[obj_header(b, (e & (IN_FILE - 1)) as usize)?.1..];
+                let found = lex::get(d, b"Filter").and_then(lex::name) == Some(b"Standard");
+                (found && lex::get(d, b"O").is_some()).then_some(d)
+            });
         }
         let _ = self.setup_crypt();
         for s in stms {
@@ -552,26 +575,12 @@ impl<'a> Doc<'a> {
     }
 
     fn setup_crypt(&mut self) -> Result<(), &'static str> {
-        // Any trailer (classic or stream) carrying /Encrypt will do.
-        let b = self.data;
-        let tail = b.len().saturating_sub(2048);
-        let mut found = self.trailer;
-        let start = lex::rfind(&b[tail..], b"startxref")
-            .and_then(|p| lex::uint(b, lex::ws(b, tail + p + 9)))
-            .map_or(b.len(), |x| x.0);
-        if found.is_none() && start < b.len() {
-            let i = lex::ws(b, start);
-            let d = if b[i..].starts_with(b"xref") {
-                lex::find(b, b"trailer", i).map(|t| t + 7)
-            } else {
-                obj_header(b, i).map(|x| x.1)
-            };
-            found = d.map(|d| &b[d..]);
-        }
-        let Some(tr) = found else { return Ok(()) };
-        let Some(e) = lex::get(tr, b"Encrypt") else { return Ok(()) };
-        let c = Crypt::new(self.resolve(e), lex::get(tr, b"ID").unwrap_or(b"[]"))?;
+        self.crypt = None;
+        let Some(e) = self.encrypt.filter(|e| !e.starts_with(b"null")) else { return Ok(()) };
+        let c = Crypt::new(e, self.id.unwrap_or(b"[]"), &|b| self.resolve(b))?;
         self.crypt = Some(c);
+        // Anything opened on the way was opened without a key.
+        self.stms = Slots::new(self.stms.at.len());
         Ok(())
     }
 
@@ -693,18 +702,36 @@ impl<'a> Doc<'a> {
         // A sink takes the text away as it comes, so any length is fine.
         let max = if sink.is_some() { max } else { max.min(BIG) };
         let from = out.len();
-        match &self.crypt {
-            Some(c) => {
-                // Who wants only the start gets only that much decrypted. Real
-                // compressors never need twice the size of their output.
-                let n = max.saturating_mul(2).saturating_add(4096) & !15;
-                let dec = c.decrypt(num, self.generation(num), &raw[..n.min(raw.len())]);
-                self.filter(dict, &dec, out, max, sink)
+        if let Some(c) = &self.crypt {
+            let plan = c.plan(dict, &|b| self.resolve(b));
+            // What comes out of an object stream has been decrypted with it.
+            let inner = self.entry(num as usize) & IN_FILE == 0;
+            let method = if inner { Method::Identity } else { plan.method };
+            // Who wants only the start gets only that much decrypted. Real
+            // compressors never need twice the size of their output.
+            let n = if plan.flate { max.saturating_mul(2).saturating_add(4096) & !15 } else { NONE };
+            let n = n.min(raw.len());
+            let mut buf = PLAIN.take();
+            let plain = c.decrypt(method, num, self.generation(num), &raw[..n], n == raw.len(), &mut buf);
+            self.filter(dict, plain, out, max, sink);
+            if buf.capacity() <= 1 << 24 {
+                PLAIN.set(buf);
             }
-            None => self.filter(dict, raw, out, max, sink),
-        };
+        } else {
+            self.filter(dict, raw, out, max, sink);
+        }
         self.spend(out.len().saturating_sub(from));
         Some(dict)
+    }
+
+    /// The bytes of `s`, a literal or hex string in object `num`. Strings in
+    /// files (not in content streams) must be read this way.
+    pub fn string(&self, num: u32, s: &[u8]) -> Vec<u8> {
+        let v = crypt::string(s);
+        match &self.crypt {
+            Some(c) if self.entry(num as usize) & IN_FILE != 0 => c.string(num, self.generation(num), &v),
+            _ => v,
+        }
     }
 
     fn generation(&self, num: u32) -> u32 {
@@ -728,8 +755,15 @@ impl<'a> Doc<'a> {
             return None;
         }
         let (mut out, mut codec) = (Vec::new(), None);
-        let plain = self.crypt.as_ref().map(|c| c.decrypt(num, self.generation(num), raw));
-        self.filter_to(dict, plain.as_deref().unwrap_or(raw), &mut out, BIG, None, Some(&mut codec))?;
+        let mut buf = Vec::new();
+        let plain = match &self.crypt {
+            Some(c) if self.entry(num as usize) & IN_FILE != 0 => {
+                let plan = c.plan(dict, &|b| self.resolve(b));
+                c.decrypt(plan.method, num, self.generation(num), raw, true, &mut buf)
+            }
+            _ => raw,
+        };
+        self.filter_to(dict, plain, &mut out, BIG, None, Some(&mut codec))?;
         self.spend(out.len());
         Some((dict, out, codec))
     }
