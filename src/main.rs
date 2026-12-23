@@ -5,6 +5,7 @@ use std::time::Instant;
 
 extern "C" {
     fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(a: *mut u8, n: usize) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
     fn _exit(code: i32) -> !;
@@ -18,7 +19,7 @@ fn map(path: &OsStr) -> std::io::Result<&'static [u8]> {
     if n == 0 {
         return Ok(&[]);
     }
-    // SAFETY: fresh private read-only mapping that is never unmapped.
+    // SAFETY: fresh private read-only mapping; only `Mapped` ever ends one.
     unsafe {
         let p = mmap(std::ptr::null_mut(), n, 1, 2, f.as_raw_fd(), 0);
         if p as isize == -1 {
@@ -26,6 +27,82 @@ fn map(path: &OsStr) -> std::io::Result<&'static [u8]> {
         }
         Ok(std::slice::from_raw_parts(p, n))
     }
+}
+
+/// A mapping that ends with its owner: a batch may have thousands of files.
+struct Mapped(&'static [u8]);
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.0
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            // SAFETY: made by `map`, and nobody else holds the slice: it is
+            // only lent out through `deref`.
+            unsafe { munmap(self.0.as_ptr() as *mut u8, self.0.len()) };
+        }
+    }
+}
+
+/// Names for the output files: `a.pdf` becomes `a.txt`. Files that share a name
+/// get their directories in front, and a number if that is not enough.
+fn names(files: &[&OsStr]) -> Vec<String> {
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let stem = |p: &str| match p.len().checked_sub(4).and_then(|k| p.get(k..)) {
+        Some(e) if e.eq_ignore_ascii_case(".pdf") => p[..p.len() - 4].to_string(),
+        _ => p.to_string(),
+    };
+    let base: Vec<String> = files.iter().map(|f| stem(f.rsplit('/').next().unwrap())).collect();
+    let mut count = std::collections::HashMap::new();
+    base.iter().for_each(|b| *count.entry(b.clone()).or_insert(0usize) += 1);
+    let mut used = std::collections::HashSet::new();
+    let name = |(b, f): (&String, &String)| {
+        let dirs = || stem(f.trim_start_matches(['.', '/'])).replace('/', "_");
+        let n = if count[b] == 1 { b.clone() } else { dirs() };
+        (1..).map(|k| if k == 1 { format!("{n}.txt") } else { format!("{n}.{k}.txt") }).find(|n| used.insert(n.clone())).unwrap()
+    };
+    base.iter().zip(&files).map(name).collect()
+}
+
+/// Writes the text of every file into directory `out`; false if any failed.
+fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("{}: {e}", out.display());
+        return false;
+    }
+    let names = names(files);
+    use std::os::unix::fs::MetadataExt;
+    let (mut sizes, mut inputs) = (Vec::new(), std::collections::HashSet::new());
+    for f in files {
+        let m = std::fs::metadata(f).ok();
+        sizes.push(m.as_ref().map_or(0, |m| m.len()));
+        inputs.extend(m.map(|m| (m.dev(), m.ino())));
+    }
+    let good = std::sync::atomic::AtomicBool::new(true);
+    blitzpdf::extract_many(
+        &sizes,
+        threads,
+        |k| map(files[k]).map(Mapped),
+        |k, r| {
+            let r = r.and_then(|t| {
+                let path = std::path::Path::new(out).join(&names[k]);
+                // Not over an input: it may be mapped at this moment.
+                if std::fs::metadata(&path).is_ok_and(|m| inputs.contains(&(m.dev(), m.ino()))) {
+                    return Err(format!("{} is an input file", path.display()));
+                }
+                let w = std::fs::File::create(&path).and_then(|mut f| t.write_to(&mut f));
+                w.map_err(|e| format!("{}: {e}", path.display()))
+            });
+            if let Err(e) = r {
+                eprintln!("{}: {e}", files[k].display());
+                good.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    good.into_inner()
 }
 
 /// `--tables`: every table as tab-separated lines; `--images`: every picture as a file.
@@ -86,10 +163,18 @@ extern "C" fn start(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
 
 fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
     let (mut path, mut threads, mut bench) = (None, 0, 0);
-    let (mut tables, mut images) = (false, None);
+    let (mut tables, mut images, mut out, mut files) = (false, None, None, Vec::new());
     while let Some(x) = a.next() {
         if x == "--images" {
             images = a.next();
+            continue;
+        }
+        if x == "--batch" {
+            out = a.next();
+            if out.is_none() {
+                path = None;
+                break;
+            }
             continue;
         }
         let mut n = || a.next().and_then(|v| v.to_str()?.parse().ok()).unwrap_or(0);
@@ -97,11 +182,16 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
             "--tables" => tables = true,
             "-t" => threads = n(),
             "--bench" => bench = n(),
+            _ if out.is_some() => files.push(x),
             _ => path = Some(x),
         }
     }
+    if let Some(out) = out {
+        files.extend(path); // named before `--batch`
+        return !batch(out, &files, threads) as i32;
+    }
     let Some(path) = path else {
-        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]");
+        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]\n       blitzpdf --batch FOLDER [-t THREADS] FILES.pdf...");
         return 2;
     };
     if tables || images.is_some() {
