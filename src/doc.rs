@@ -149,6 +149,9 @@ pub struct Doc<'a> {
     may_lazy: bool,
     /// Object numbers are below this.
     count: usize,
+    /// Entry for a free object of the section being read (its number).
+    free: u64,
+    hybrid: bool,
     /// The lazy index has a malformed row or a wrong offset.
     broken: AtomicBool,
     /// Two tag bits, then either a file offset or (object stream << 32 | index).
@@ -204,6 +207,8 @@ impl<'a> Doc<'a> {
             lazy: None,
             may_lazy: lazy,
             count: 0,
+            free: 0,
+            hybrid: false,
             broken: AtomicBool::new(false),
             xref: Vec::new(),
             stms: Slots::default(),
@@ -295,11 +300,14 @@ impl<'a> Doc<'a> {
         let mut seen = Vec::new();
         while !seen.contains(&next) && next < self.data.len() {
             seen.push(next);
+            self.free = seen.len() as u64;
             let i = lex::ws(self.data, next);
             let tr = if self.data[i..].starts_with(b"xref") {
                 let t = self.xref_table(i + 4)?;
                 if let Some((h, _)) = lex::get(t, b"XRefStm").and_then(|b| lex::uint(b, 0)) {
+                    self.hybrid = true;
                     self.xref_stream(h);
+                    self.hybrid = false;
                 }
                 t
             } else {
@@ -329,7 +337,7 @@ impl<'a> Doc<'a> {
         if n >= self.xref.len() {
             self.grow(n.saturating_add(1));
         }
-        if let Some(e) = self.xref.get_mut(n).filter(|e| **e == 0) {
+        if let Some(e) = self.xref.get_mut(n).filter(|e| **e == 0 || self.hybrid && **e == self.free) {
             *e = v;
         }
     }
@@ -378,7 +386,7 @@ impl<'a> Doc<'a> {
             // Entries in the exact 20-byte form the standard asks for.
             while k < n {
                 let Some((v, free)) = b.get(i..i + 20).and_then(|e| entry20(e.try_into().unwrap())) else { break };
-                self.set(first.saturating_add(k), if free { 1 } else { IN_FILE | v });
+                self.set(first.saturating_add(k), if free { self.free } else { IN_FILE | v });
                 i += 20;
                 k += 1;
             }
@@ -388,7 +396,7 @@ impl<'a> Doc<'a> {
                 let j = lex::ws(b, j);
                 match b.get(j)? {
                     b'n' => self.set(first.saturating_add(k), IN_FILE | off as u64),
-                    b'f' => self.set(first.saturating_add(k), 1), // free, but known
+                    b'f' => self.set(first.saturating_add(k), self.free), // free, but known
                     _ => return None,
                 }
                 i = j + 1;
