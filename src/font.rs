@@ -253,6 +253,13 @@ pub(crate) fn glyph(b: &[u8], s: usize, e: usize, long: &mut Vec<Box<[u8]>>) -> 
 }
 #[inline(never)]
 fn glyph_parts(name: &[u8], long: &mut Vec<Box<[u8]>>) -> u64 {
+    let plain;
+    let name = if name.contains(&b'#') {
+        plain = lex::plain_name(name);
+        &plain[..]
+    } else {
+        name
+    };
     let mut out = String::new();
     let base = name.split(|&c| c == b'.').next().unwrap_or(b"");
     for part in base.split(|&c| c == b'_') {

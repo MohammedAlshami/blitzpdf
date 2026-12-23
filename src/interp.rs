@@ -263,6 +263,10 @@ pub struct Interp<'d, 's> {
     size: f32,
     moved: bool,
     page_start: usize,
+    /// Resources of the page, asked for what a form's own do not have.
+    page_res: &'d [u8],
+    /// Stands in for fonts that are nowhere to be found.
+    stand_in: *const Font,
     /// Start of the last moved run: device position, offset in `out`.
     at: (f32, f32),
     run_at: usize,
@@ -388,6 +392,8 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
+            page_res: p.resources,
+            stand_in: std::ptr::null(),
             at: (f32::MAX, 0.0),
             run_at: start,
             out,
@@ -470,6 +476,43 @@ impl<'d, 's> Interp<'d, 's> {
             Some(m) => m.get(name).copied(),
             None => lex::get(self.found[k].dict, name),
         }
+    }
+
+    /// What a plain look-up did not find: the name is spelled with `#xx`
+    /// somewhere, or a form relies on the resources of its page.
+    #[cold]
+    #[inline(never)]
+    fn find_hard(&mut self, res: &'d [u8], kind: &'static [u8], name: &[u8]) -> Option<&'d [u8]> {
+        for res in [res, self.page_res] {
+            if let Some(v) = self.find(res, kind, name) {
+                return Some(v);
+            }
+            let key = (res.as_ptr() as usize, kind);
+            let Some(dict) = self.found.iter().find(|f| f.key == key).map(|f| f.dict) else { continue };
+            if !self.doc.spend(dict.len()) {
+                return None;
+            }
+            if name.contains(&b'#') || dict.contains(&b'#') {
+                if let Some((_, v)) = lex::dict(dict).find(|(k, _)| lex::same_name(k, name)) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// A font under a name that `find` does not know. Every viewer shows the
+    /// text all the same, in Helvetica if need be.
+    #[cold]
+    #[inline(never)]
+    fn other_font(&mut self, res: &'d [u8], name: &[u8]) -> *const Font {
+        if let Some(f) = self.find_hard(res, b"Font", name) {
+            return self.load_font(f);
+        }
+        if self.stand_in.is_null() {
+            self.stand_in = self.load_font(b"<</Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>");
+        }
+        self.stand_in
     }
 
     /// `f` is the value of an entry in a /Font resource dictionary.
@@ -720,8 +763,10 @@ impl<'d, 's> Interp<'d, 's> {
                         continue;
                     }
                     let n = name_back(b, p);
-                    let f = self.find(res, b"Font", n);
-                    self.st.font = f.map_or(std::ptr::null(), |f| self.load_font(f));
+                    self.st.font = match self.find(res, b"Font", n) {
+                        Some(f) => self.load_font(f),
+                        None => self.other_font(res, n),
+                    };
                     *slot = (q, self.st.font);
                 }
                 TC => self.st.tc = num_back(b, &mut p),
@@ -816,7 +861,7 @@ impl<'d, 's> Interp<'d, 's> {
     fn form(&mut self, res: &'d [u8], name: &[u8], depth: usize) {
         self.note_end();
         let doc = self.doc;
-        let Some(x) = self.find(res, b"XObject", name) else { return };
+        let Some(x) = self.find(res, b"XObject", name).or_else(|| self.find_hard(res, b"XObject", name)) else { return };
         let Some((n, _)) = lex::reference(x, 0) else { return };
         let d = doc.obj(n);
         match lex::get(d, b"Subtype") {
