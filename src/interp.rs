@@ -279,6 +279,8 @@ pub struct Interp<'d, 's> {
     /// Device box outside which text is not seen: the page, narrowed by the
     /// forms being shown.
     clip: [f32; 4],
+    /// The last run started inside `clip`.
+    seen: bool,
     /// Object numbers of the forms being shown: none is shown inside itself.
     active: Vec<u32>,
     /// Resources of the page, asked for what a form's own do not have.
@@ -446,6 +448,7 @@ impl<'d, 's> Interp<'d, 's> {
             size: 0.0,
             moved: true,
             clip: [f32::MIN, f32::MIN, f32::MAX, f32::MAX],
+            seen: true,
             pending: Vec::new(),
             mats: Vec::new(),
             back: Vec::new(),
@@ -984,10 +987,11 @@ impl<'d, 's> Interp<'d, 's> {
         }
     }
 
-    /// Is the pen inside the clip? Asked after every run shown.
+    /// Is this place inside the clip? Asked where a run starts, since that is
+    /// known anyway; only runs that start outside need a closer look (`unsee`).
     #[inline(always)]
-    fn inside(&self) -> bool {
-        let ((x, y), c) = (self.device(self.adv), &self.clip);
+    fn inside(&self, (x, y): (f32, f32)) -> bool {
+        let c = &self.clip;
         (x >= c[0]) & (x <= c[2]) & (y >= c[1]) & (y <= c[3])
     }
 
@@ -1072,6 +1076,7 @@ impl<'d, 's> Interp<'d, 's> {
         let r = size.max(self.size);
         self.size = size;
         let (x, y) = self.device(self.adv);
+        self.seen = self.inside((x, y));
         let over = (x - self.at.0).abs() + (y - self.at.1).abs() < 0.1 * r;
         let last_run = over.then_some(self.run_at);
         if !over {
@@ -1275,6 +1280,8 @@ impl<'d, 's> Interp<'d, 's> {
         if self.moved {
             self.note_end();
             over = self.separate();
+        } else {
+            self.seen = self.inside(self.device(self.adv));
         }
         let mut r = self.begin();
         let j = self.glyphs(f, b, i, end, &mut r);
@@ -1282,7 +1289,7 @@ impl<'d, 's> Interp<'d, 's> {
         let k = if b[j] == b'T' { j } else { lex::ws(&b[..end], j) };
         if b[k] == b'T' && b[k + 1] == b'j' {
             let len = undo.len;
-            if self.inside() || !self.unsee(undo.pen.0, undo) {
+            if self.seen || !self.unsee(undo.pen.0, undo) {
                 if let Some(last) = over {
                     self.drop_copy(last, len);
                 }
@@ -1305,7 +1312,7 @@ impl<'d, 's> Interp<'d, 's> {
             let mut r = self.begin();
             self.glyphs(f, b, i, end, &mut r);
             self.advance(&r, 0.0, 0.0);
-            if !self.inside() {
+            if !self.seen {
                 self.unsee(0.0, undo);
             }
             return k + 1;
@@ -1322,6 +1329,9 @@ impl<'d, 's> Interp<'d, 's> {
         }
         let down = if f.vert { -1.0 } else { 1.0 };
         let undo = self.checkpoint();
+        if !self.moved {
+            self.seen = self.inside(self.device(self.adv));
+        }
         let mut r = self.begin();
         let (mut kern, mut gap) = (0f32, 0f32);
         // Character spacing widens every gap; tightly set lines need it counted.
@@ -1391,7 +1401,7 @@ while i < end {
         let k = if b[i] == b'T' { i } else { lex::ws(&b[..end], i) };
         if b[k] == b'T' && b[k + 1] == b'J' {
             let len = undo.len;
-            if self.inside() || !self.unsee(undo.pen.0, undo) {
+            if self.seen || !self.unsee(undo.pen.0, undo) {
                 if let Some(last) = over {
                     self.drop_copy(last, len);
                 }

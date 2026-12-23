@@ -275,10 +275,20 @@ fn num_back_scalar(b: &[u8], i: &mut usize) -> f32 {
     *i = p;
     if digits > 18 {
         // More than `v` holds: some producers write 20 and more.
-        let mut at = p;
-        return num_fwd(b, &mut at);
+        return long_number(b, p);
     }
     r
+}
+
+/// The number at `i`, which has more digits than fit into 64 bits.
+#[cold]
+#[inline(never)]
+fn long_number(b: &[u8], i: usize) -> f32 {
+    let mut dot = false;
+    let body = i + matches!(b[i], b'-' | b'+') as usize;
+    let n = b[body..].iter().take_while(|&&c| c.is_ascii_digit() || c == b'.' && !std::mem::replace(&mut dot, true)).count();
+    let r = std::str::from_utf8(&b[body..body + n]).ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    if b[i] == b'-' { -r } else { r }
 }
 
 /// Reads a number starting at `*i`. Up to 7 digits without a dot (nearly every
@@ -299,17 +309,13 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         *i = p + len;
         return f32::from_bits((v as i32 as f32).to_bits() ^ (neg as u32) << 31);
     }
-    let (mut p, mut v, mut frac, mut dot, mut over) = (p, 0u64, 0usize, false, 0);
+    let (first, start) = (*i, p);
+    let (mut p, mut v, mut frac, mut dot) = (p, 0u64, 0usize, false);
     loop {
         let d = b[p].wrapping_sub(b'0');
         if d < 10 {
-            // Digits beyond what `v` holds only count for the size.
-            if v < 100_000_000_000_000_000 {
-                v = v * 10 + d as u64;
-                frac += dot as usize;
-            } else {
-                over += !dot as i32;
-            }
+            v = v.wrapping_mul(10).wrapping_add(d as u64);
+            frac += dot as usize;
         } else if b[p] == b'.' && !dot {
             dot = true;
         } else {
@@ -318,13 +324,10 @@ pub fn num_fwd(b: &[u8], i: &mut usize) -> f32 {
         p += 1;
     }
     *i = p.max(*i + 1);
-    let mut r = match INV10.get(frac) {
-        Some(s) => v as f32 * s,
-        None => v as f32 / 10f32.powi(frac.min(99) as i32),
-    };
-    if over > 0 {
-        r *= 10f32.powi(over);
+    if p - start > 19 {
+        return long_number(b, first);
     }
+    let r = v as f32 * INV10[frac.min(19)];
     if neg { -r } else { r }
 }
 
