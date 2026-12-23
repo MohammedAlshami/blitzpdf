@@ -34,6 +34,8 @@ def check(name,d,strict=True):
     return a
 for n,x in H.items():
     x=dict(x); w=x.pop("w",b""); a=check(n,pdf(s,b"10 0 R",J if "ToU" not in n and "gid" not in n else I,w,x)); print(f"{n:28} {a[2]*1e3:6.0f} ms {len(a[1])} bytes")
+import rtl
+C=C+[(n,None,rtl.doc(i),0,0,{},0) for n,i,_ in rtl.C]
 random.seed(8); words=[b"<",b">",b"<<",b"[",b"]",b"(",b"endcidrange",b"begincidrange",b"begincidchar",b"usecmap",b"beginbfrange",b"<00> <ffffffff> 1",b"/WMode 1 def",b"/Identity-V usecmap",b"/GBK2K-V usecmap",b"/Encoding/90ms-RKSJ-V",b"/UseCMap 10 0 R",b"%",b"-1",b"99999999999"]
 seen=0
 for i in range(N):

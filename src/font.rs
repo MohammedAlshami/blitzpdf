@@ -10,6 +10,7 @@
 
 use crate::cmaps::{self, CMap};
 use crate::doc::Doc;
+use crate::interp::rtl::glyph_text;
 use crate::lex;
 use crate::tables::*;
 use std::cell::Cell;
@@ -417,6 +418,9 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, fuel: &mut usize, f: &mut
     let mut text = |f: &mut dyn FnMut(u32, u64, &str), c: u32, d: &[u8]| {
         s.clear();
         utf16(d, &mut s);
+        if let Some(t) = glyph_text(&s) {
+            s = t;
+        }
         if s.len() <= 5 { f(c, pack(s.as_bytes()), "") } else { f(c, 0, &s) }
     };
     loop {
