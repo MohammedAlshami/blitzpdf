@@ -15,8 +15,8 @@ In rough order. Much of the first group exists as prototypes that still need mer
 
 **More files**
 - [x] AES-256 encryption
-- [ ] Predefined Chinese, Japanese and Korean encodings, vertical text
-- [ ] Arabic and Hebrew in reading order
+- [x] Predefined Chinese, Japanese and Korean encodings, vertical text
+- [x] Arabic and Hebrew in reading order
 
 **Use**
 - [x] Batch mode for many files

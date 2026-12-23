@@ -118,8 +118,7 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 |---|---|
 | Scanned PDFs | No text comes out. That needs OCR, which is not planned |
 | Files that need a password | Not supported: they give a clear error |
-| Chinese, Japanese, Korean | Only fonts that carry their own text mapping |
-| Vertical text, Arabic and Hebrew order | Not handled yet |
+| Arabic and Hebrew | Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms |
 | Tables | Only those with a caption ("Table 3 ..."), in English |
 | Headings, Markdown | Not produced |
 | ARM, macOS, Windows | Not tested. Windows does not build |
