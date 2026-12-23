@@ -883,6 +883,17 @@ impl<'d, 's> Interp<'d, 's> {
         let from = from.min(self.out.len());
         let seg = &self.out[from..];
         let shown = |b: &&u8| !matches!(**b, b' ' | b'\n');
+        // A blank glyph that stands for a soft hyphen is no blank.
+        if text == "\u{ad}" && seg.iter().all(|b| !shown(&b)) {
+            let mut at = from;
+            for i in from..self.out.len() {
+                if self.out[i] != b' ' {
+                    self.out[at] = self.out[i];
+                    at += 1;
+                }
+            }
+            return self.out.truncate(at);
+        }
         // Nothing visible (or nothing to say): what is there is good enough.
         let Some(lead) = seg.iter().position(|b| shown(&b)) else { return };
         if text.is_empty() || seg.iter().filter(shown).eq(text.as_bytes().iter().filter(shown)) {
