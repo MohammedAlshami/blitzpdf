@@ -116,7 +116,7 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 | | |
 |---|---|
 | Scanned PDFs | No text comes out. That needs OCR, which is not planned |
-| AES-256 encryption, files that need a password | Not supported yet |
+| Files that need a password | Not supported: they give a clear error |
 | Chinese, Japanese, Korean | Only fonts that carry their own text mapping |
 | Vertical text, Arabic and Hebrew order | Not handled yet |
 | Tables | Only those with a caption ("Table 3 ..."), in English |

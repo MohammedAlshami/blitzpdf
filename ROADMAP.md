@@ -14,7 +14,7 @@ In rough order. Much of the first group exists as prototypes that still need mer
 - [ ] Rare cases of the PDF specification: escaped names, odd inline images, hybrid files
 
 **More files**
-- [ ] AES-256 encryption
+- [x] AES-256 encryption
 - [ ] Predefined Chinese, Japanese and Korean encodings, vertical text
 - [ ] Arabic and Hebrew in reading order
 
