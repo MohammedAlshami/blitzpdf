@@ -314,6 +314,8 @@ pub struct Interp<'d, 's> {
     long_left: usize,
     /// Open /ActualText span: output length at its start, nesting, the text.
     actual: Option<(usize, u32, String)>,
+    /// Were glyphs shown since the /ActualText span began?
+    showed: bool,
 }
 
 /// A PDF text string: UTF-16 or UTF-8 with a mark, else (nearly) Latin-1.
@@ -479,6 +481,7 @@ impl<'d, 's> Interp<'d, 's> {
             found: Vec::new(),
             long_left: 1 << 24,
             actual: None,
+            showed: false,
         };
         let mut cur = Cur::new(p.resources, 0);
         it.clip_to_page(p.dict);
@@ -733,7 +736,13 @@ impl<'d, 's> Interp<'d, 's> {
                     while REG[b[i] as usize] {
                         i += 1;
                     }
-                    if self.actual.is_some() {
+                    if self.actual.is_none() && b[at..i] == *b"BDC" {
+                        if !LAST && i >= safe {
+                            i = at;
+                            break;
+                        }
+                        self.named_properties(res, b, at);
+                    } else if self.actual.is_some() {
                         if !LAST && i >= safe {
                             i = at;
                             break;
@@ -885,10 +894,43 @@ impl<'d, 's> Interp<'d, 's> {
             None => {
                 if let Some(v) = lex::get(&b[i..e], b"ActualText") {
                     self.actual = Some((self.out.len(), 0, text_string(v)));
+                    self.showed = false;
                 }
             }
         }
         k + 3
+    }
+
+    /// `/Tag /Name BDC`, with the `BDC` at `at`: opens a span if the named
+    /// properties have an /ActualText.
+    #[cold]
+    fn named_properties(&mut self, res: &'d [u8], b: &[u8], at: usize) {
+        let mut e = at;
+        while e > 0 && lex::is_ws(b[e - 1]) {
+            e -= 1;
+        }
+        let mut s = e;
+        while s > 0 && e - s < 128 && lex::is_reg(b[s - 1]) {
+            s -= 1;
+        }
+        if s == 0 || s == e || b[s - 1] != b'/' {
+            return;
+        }
+        let name = &b[s..e];
+        let Some(v) = self.find(res, b"Properties", name).or_else(|| self.find_hard(res, b"Properties", name)) else { return };
+        let d = match lex::reference(v, 0) {
+            Some((n, _)) => self.doc.obj(n),
+            None => v,
+        };
+        // Looking through it is work, and a file can ask for it again and again.
+        let d = &d[..lex::skip(d, 0)];
+        if !self.doc.spend(d.len()) {
+            return;
+        }
+        if let Some(v) = lex::get(d, b"ActualText") {
+            self.actual = Some((self.out.len(), 0, text_string(v)));
+            self.showed = false;
+        }
     }
 
     /// Marked-content operators inside an /ActualText span.
@@ -920,8 +962,15 @@ impl<'d, 's> Interp<'d, 's> {
             }
             return self.out.truncate(at);
         }
+        // It is in reading order; what is on the page is turned around later.
+        let text = rtl::glyph_text(&text).unwrap_or(text);
         // Nothing visible (or nothing to say): what is there is good enough.
-        let Some(lead) = seg.iter().position(|b| shown(&b)) else { return };
+        let lead = match seg.iter().position(|b| shown(&b)) {
+            Some(k) => k,
+            // Glyphs the font gives no meaning to still are what the text says.
+            None if self.showed && self.seen && !text.trim().is_empty() => seg.len(),
+            None => return,
+        };
         if text.is_empty() || seg.iter().filter(shown).eq(text.as_bytes().iter().filter(shown)) {
             return;
         }
@@ -1285,6 +1334,7 @@ impl<'d, 's> Interp<'d, 's> {
         self.adv += ((r.w as f32 + kern) * em + r.n as f32 * s.tc + r.sp as f32 * s.tw) * th;
         self.tail = gap * em * th;
         self.dirty = true;
+        self.showed |= r.n != 0;
     }
 
     /// The current font, detached from `self`.
@@ -1375,6 +1425,13 @@ impl<'d, 's> Interp<'d, 's> {
 while i < end {
             match b[i] {
                 b'(' | b'<' => {
+                    // A number that takes the pen back past the last glyph is a
+                    // jump, which right-to-left text needs to know about.
+                    let jumped = self.track && gap * down < -160.0 && r.n != 0;
+                    if jumped {
+                        self.advance(&r, kern, gap);
+                        (r.w, r.n, r.sp, kern, self.moved) = (0, 0, 0, 0.0, true);
+                    }
                     if self.moved {
                         self.note_end();
                         // A leading kern shifts where the run really starts.

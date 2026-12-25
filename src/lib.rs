@@ -419,3 +419,55 @@ fn run<'d>(doc: &'d Doc<'d>, leaves: &'d [Leaf<'d>], threads: usize, join: bool)
     }
     d
 }
+
+#[cfg(test)]
+mod tests {
+    /// One page with a font `F`, whose codes are read by `cmap`, without an index.
+    fn page(cmap: &str, content: &str, properties: &str) -> String {
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/Properties<<{properties}>>>>>>endobj\n\
+             5 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R>>endobj\n\
+             6 0 obj<</Length {}>>stream\n{cmap}\nendstream endobj\n4 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n\
+             trailer<</Root 1 0 R>>\n",
+            cmap.len(),
+            content.len()
+        );
+        super::extract(pdf.as_bytes(), 1).ok().unwrap().text.trim().to_string()
+    }
+
+    const HEBREW: &str = "4 beginbfchar <61> <05D0> <62> <05D1> <63> <05D2> <64> <05D3> endbfchar";
+    const LATIN: &str = "3 beginbfchar <41> <0041> <42> <0042> <43> <0043> endbfchar";
+
+    #[test]
+    fn actual_text_named_in_the_properties() {
+        let got = page(LATIN, "BT /F 10 Tf 50 700 Td /Span /P1 BDC (A) Tj EMC (B) Tj ET", "/P1 <</ActualText (xy)>>");
+        assert_eq!(got, "xyB");
+    }
+
+    #[test]
+    fn actual_text_over_glyphs_without_meaning() {
+        let got = page(LATIN, "BT /F 10 Tf 50 700 Td (A) Tj /Span <</ActualText (xy)>> BDC <09> Tj EMC (A) Tj ET", "");
+        assert_eq!(got, "AxyA");
+    }
+
+    #[test]
+    fn right_to_left_actual_text_keeps_its_order() {
+        // Drawn from left to right: gimel, then a glyph that stands for "alef bet".
+        let got = page(HEBREW, "BT /F 10 Tf 50 700 Td (c) Tj /Span <</ActualText <FEFF05D005D1>>> BDC (d) Tj EMC ET", "");
+        assert_eq!(got, "\u{5d0}\u{5d1}\u{5d2}");
+    }
+
+    #[test]
+    fn letters_moved_left_one_by_one_in_an_array() {
+        // Stored in reading order, each drawn to the left of the one before.
+        let got = page(HEBREW, "BT /F 10 Tf 300 700 Td [(a) 1100 (b) 1100 (c) 1100 (d)] TJ ET", "");
+        assert_eq!(got, "\u{5d0}\u{5d1}\u{5d2}\u{5d3}");
+    }
+
+    #[test]
+    fn arabic_decimal_separator() {
+        let cmap = "4 beginbfchar <61> <0661> <62> <066B> <63> <0662> <64> <0628> endbfchar";
+        assert_eq!(page(cmap, "BT /F 10 Tf 50 700 Td (abc d) Tj ET", "").split_whitespace().last(), Some("\u{661}\u{66b}\u{662}"));
+    }
+}
