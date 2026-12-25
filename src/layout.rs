@@ -443,6 +443,8 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         }
     }
     r.run(&content, Res { list: vec![p.resources], maps: HashMap::new() });
+    // Characters are paid for in lots: a page with few takes no more than they need.
+    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
     let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
     if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
         r.out = Page { width, height, ..Page::default() };

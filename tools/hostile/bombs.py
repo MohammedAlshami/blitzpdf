@@ -367,6 +367,10 @@ def pictures_of_nothing():
 def run(cmd):
     def limit():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        # The loop below looks 200 times a second; these hold in between, and
+        # should this script be killed. Address space is more than memory used.
+        resource.setrlimit(resource.RLIMIT_CPU, (int(SECONDS) + 2,) * 2)
+        resource.setrlimit(resource.RLIMIT_AS, ((MB + 500) << 20,) * 2)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=limit)
     page, tick, peak, cpu, why = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_CLK_TCK"), 0, 0, ""
     while p.poll() is None:

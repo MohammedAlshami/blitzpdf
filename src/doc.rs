@@ -259,6 +259,11 @@ impl<'a> Doc<'a> {
         self.room.fetch_sub(n, Ordering::Relaxed) > n
     }
 
+    /// Gives back what was asked for and is not needed after all.
+    pub(crate) fn release(&self, n: usize) {
+        self.room.fetch_add(n as i64, Ordering::Relaxed);
+    }
+
     /// Pays for looking at `n` bytes to find something, if they were many. In
     /// an honest file they never are, but a dictionary may be megabytes long
     /// and be asked again and again.
