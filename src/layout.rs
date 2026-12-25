@@ -10,7 +10,7 @@
 use crate::doc::{Doc, Page as DocPage};
 use crate::font::{Font, LONG};
 use crate::lex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 type M = [f32; 6];
@@ -144,6 +144,12 @@ pub struct Layout {
 
 /// Drawings with more pieces than this are not going to be tables.
 const SHAPES: usize = 100_000;
+/// More open marked-content sections than this are only counted.
+const MARKS: usize = 10_000;
+/// Memory for a character: itself, and its entry in `Reader::places`.
+const CHAR: usize = 100;
+/// The memory for characters is asked for in lots of this many.
+const LOT: usize = 1 << 16;
 
 /// Reads the whole document. `threads == 0`: one per core, few for small files.
 pub fn layout(data: &[u8], threads: usize) -> Result<Layout, &'static str> {
@@ -327,7 +333,7 @@ struct Sub {
 struct Reader<'d, 'a> {
     doc: &'d Doc<'d>,
     all: &'a Fonts,
-    hidden_layers: &'a [u32],
+    hidden_layers: &'a HashSet<u32>,
     fonts: Vec<(Cell, u16, bool)>,
     by_object: HashMap<u32, usize>,
     out: Page,
@@ -338,6 +344,13 @@ struct Reader<'d, 'a> {
     pen: Option<(f32, f32)>,
     blank: bool,
     marks: Vec<Mark>,
+    /// How many of `marks` have a replacement text, and how many more are open
+    /// than are kept there.
+    texts: usize,
+    more_marks: usize,
+    /// Characters that memory has been asked for; whether it was refused.
+    paid: usize,
+    full: bool,
     open_forms: Vec<u32>,
     /// Characters already drawn, by place: finds text printed twice.
     places: HashMap<(char, i32, i32), u32>,
@@ -357,13 +370,21 @@ impl<'d> Res<'d> {
             // The innermost dictionary wins; the ones around it help out.
             for r in list.iter().rev() {
                 if let Some(d) = doc.get(r, kind) {
-                    m.extend(lex::dict(d));
+                    let mut it = lex::dict(d);
+                    m.extend(it.by_ref());
+                    // Done again for every form that is shown.
+                    if !doc.spend(64 + 8 * it.at()) {
+                        break;
+                    }
                 }
             }
             m
         });
         if let Some(v) = map.get(name) {
             return Some(v);
+        }
+        if !doc.spend(16 * map.len()) {
+            return None;
         }
         let want = lex::plain_name(name);
         map.iter().find(|(k, _)| (k.contains(&b'#') || name.contains(&b'#')) && lex::plain_name(k) == want).map(|(_, v)| *v)
@@ -399,6 +420,10 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         pen: None,
         blank: false,
         marks: Vec::new(),
+        texts: 0,
+        more_marks: 0,
+        paid: 0,
+        full: !doc.hold(0),
         open_forms: Vec::new(),
         places: HashMap::new(),
     };
@@ -418,6 +443,12 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         }
     }
     r.run(&content, Res { list: vec![p.resources], maps: HashMap::new() });
+    // Characters are paid for in lots: a page with few takes no more than they need.
+    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
+    let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
+    if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
+        r.out = Page { width, height, ..Page::default() };
+    }
     r.out.links = nav.links(p.dict, &ctm);
     fix_type3(&mut r.out.chars, all);
     spread(&mut r.out.chars);
@@ -468,7 +499,7 @@ impl<'d> Reader<'d, '_> {
         let mut i = 0;
         loop {
             i = lex::ws(b, i);
-            let Some(&c) = b.get(i) else { break };
+            let Some(&c) = b.get(i).filter(|_| !self.full) else { break };
             let from = i;
             match c {
                 b'0'..=b'9' | b'-' | b'+' | b'.' => {
@@ -667,7 +698,7 @@ impl<'d> Reader<'d, '_> {
                 }
                 b"BI" => i = self.inline_image(b, i),
 
-                b"BMC" => self.marks.push(Mark { mcid: self.mcid(), hidden: self.concealed(), text: None }),
+                b"BMC" => self.push_mark(Mark { mcid: self.mcid(), hidden: self.concealed(), text: None }),
                 b"BDC" => {
                     let props = match lex::name(last) {
                         Some(n) => res.get(self.doc, b"Properties", n),
@@ -697,24 +728,39 @@ impl<'d> Reader<'d, '_> {
         self.marks.last().is_some_and(|m| m.hidden)
     }
 
+    fn push_mark(&mut self, m: Mark) {
+        if self.marks.len() < MARKS {
+            self.texts += m.text.is_some() as usize;
+            self.marks.push(m);
+        } else {
+            self.more_marks += 1;
+        }
+    }
+
     fn mark(&mut self, props: &[u8], layer: bool) {
         let doc = self.doc;
-        let d = doc.resolve(props);
+        // The same properties can be named by any number of sections.
+        let d = if doc.spend(256) { doc.resolve(props) } else { b"" };
         let mcid = doc.get(d, b"MCID").and_then(lex::num).map_or(self.mcid(), |n| n as i32);
         let off = |v: &[u8]| lex::reference(v, 0).is_some_and(|(n, _)| self.hidden_layers.contains(&n));
         let hidden = self.concealed() || layer && (off(props) || {
             // A membership dictionary: hidden if all its layers are.
             let g = lex::get(d, b"OCGs").unwrap_or(b"");
             let list = doc.resolve(g);
-            off(g) || list.starts_with(b"[") && lex::array(list).count() > 0 && lex::array(list).all(off)
+            off(g) || list.starts_with(b"[") && doc.spend(8 * lex::skip(list, 0)) && lex::array(list).count() > 0 && lex::array(list).all(off)
         });
-        let nested = self.marks.iter().any(|m| m.text.is_some());
-        let text = doc.get(d, b"ActualText").filter(|_| !nested).map(|t| (crate::nav::text(t), self.out.chars.len()));
-        self.marks.push(Mark { mcid, hidden, text });
+        let text = doc.get(d, b"ActualText").filter(|t| self.texts == 0 && doc.spend(8 * lex::skip(t, 0)));
+        let text = text.map(|t| (crate::nav::text(t), self.out.chars.len()));
+        self.push_mark(Mark { mcid, hidden, text });
     }
 
     fn unmark(&mut self) {
+        if self.more_marks > 0 {
+            self.more_marks -= 1;
+            return;
+        }
         let Some(Mark { text: Some((text, from)), .. }) = self.marks.pop() else { return };
+        self.texts -= 1;
         let chars = &mut self.out.chars;
         let from = from.min(chars.len());
         let old = &chars[from..];
@@ -742,6 +788,10 @@ impl<'d> Reader<'d, '_> {
         if let Some(&k) = self.by_object.get(&num).filter(|_| num != 0) {
             return k;
         }
+        // One without a number is read again at every `Tf`.
+        if !self.doc.spend(64) {
+            return usize::MAX;
+        }
         let (cell, id, info) = self.all.add(self.doc, value);
         self.fonts.push((cell, id, info.type3));
         self.by_object.insert(num, self.fonts.len() - 1);
@@ -768,7 +818,9 @@ impl<'d> Reader<'d, '_> {
             } else {
                 lex::unescape(s, 0, &mut bytes);
             }
-            me.glyphs(f, id, &bytes);
+            for s in bytes.chunks(LOT) {
+                me.glyphs(f, id, s);
+            }
         };
         match what.first() {
             Some(b'(' | b'<') => string(self, what),
@@ -792,6 +844,13 @@ impl<'d> Reader<'d, '_> {
     }
 
     fn glyphs(&mut self, f: &Font, id: u16, s: &[u8]) {
+        while self.out.chars.len() > self.paid && !self.full {
+            self.paid += LOT;
+            self.full = !self.doc.hold(CHAR * LOT);
+        }
+        if self.full {
+            return;
+        }
         let st = self.st;
         let m = mul(&self.tm, &st.ctm);
         let along = (m[0] * m[0] + m[1] * m[1]).sqrt();
@@ -913,8 +972,8 @@ impl<'d> Reader<'d, '_> {
         let cell = |v: f32| (v / 2.0).floor() as i32;
         let here = self.out.chars.len() as u32;
         let (cx, cy) = (cell(x), cell(y));
-        for gx in cell(x - near)..=cell(x + near).min(cell(x - near) + 8) {
-            for gy in cell(y - near)..=cell(y + near).min(cell(y - near) + 8) {
+        for gx in cell(x - near)..=cell(x + near).min(cell(x - near).saturating_add(8)) {
+            for gy in cell(y - near)..=cell(y + near).min(cell(y - near).saturating_add(8)) {
                 if let Some(&k) = self.places.get(&(ch, gx, gy)) {
                     if let Some(c) = self.out.chars.get_mut(k as usize) {
                         if c.ch == ch && (c.x0 - x).abs() < near && (c.y - y).abs() < near && (c.size - size).abs() < near {
@@ -953,6 +1012,9 @@ impl<'d> Reader<'d, '_> {
 
     fn object(&mut self, n: u32, res: &Res<'d>) {
         let doc = self.doc;
+        if !doc.spend(256) {
+            return;
+        }
         let d = doc.obj(n);
         let int = |k: &[u8]| doc.get(d, k).and_then(lex::num).unwrap_or(0.0) as u32;
         match doc.get(d, b"Subtype").and_then(lex::name) {
@@ -975,11 +1037,8 @@ impl<'d> Reader<'d, '_> {
                     list.insert(0, r);
                 }
                 self.open_forms.push(n);
-                self.mark(b"", false);
-                if let Some(oc) = lex::get(d, b"OC") {
-                    self.marks.pop();
-                    self.mark(oc, true);
-                }
+                let layer = lex::get(d, b"OC");
+                self.mark(layer.unwrap_or(b""), layer.is_some());
                 self.run(&buf, Res { list, maps: HashMap::new() });
                 self.unmark();
                 self.open_forms.pop();

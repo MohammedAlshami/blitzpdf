@@ -32,6 +32,22 @@ fn names(files: &[&OsStr]) -> Vec<String> {
     base.iter().zip(&files).map(name).collect()
 }
 
+/// Makes the file `path` through another one that is then given its name. A
+/// link that waits there under that name is replaced, not followed to whatever
+/// it points at, and nobody ever finds half a file.
+fn write_file(path: &std::path::Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = path.with_file_name(format!(".blitzpdf-{}-{n}.part", std::process::id()));
+    // `create_new` follows no link either, and never opens what is there.
+    let mut f = std::fs::File::create_new(&part)?;
+    let r = fill(&mut f).and_then(|_| std::fs::rename(&part, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
 /// Writes the text of every file into directory `out`; false if any failed.
 fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
     if let Err(e) = std::fs::create_dir_all(out) {
@@ -59,7 +75,7 @@ fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
                 if std::fs::metadata(&path).is_ok_and(|m| inputs.contains(&(m.dev(), m.ino()))) {
                     return Err(format!("{} is an input file", path.display()));
                 }
-                let w = std::fs::File::create(&path).and_then(|mut f| t.write_to(&mut f));
+                let w = write_file(&path, |f| t.write_to(f));
                 w.map_err(|e| format!("{}: {e}", path.display()))
             });
             let r = if cut { Err("the file was cut short while it was read; text may be missing".to_string()) } else { r };
@@ -99,7 +115,7 @@ fn parts(path: &OsStr, threads: usize, tables: bool, images: Option<&OsStr>) -> 
                 }
                 let Some(i) = blitzpdf::image::image(&pdf, x.object) else { continue };
                 let name = format!("page{}-{}.{}", n + 1, x.object, i.ext);
-                std::fs::write(std::path::Path::new(dir).join(&name), &i.data).map_err(|e| e.to_string())?;
+                write_file(&std::path::Path::new(dir).join(&name), |f| f.write_all(&i.data)).map_err(|e| e.to_string())?;
                 say(format!("{name}\t{}x{}", i.width, i.height))?;
             }
         }
@@ -210,6 +226,39 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
         Err(e) => {
             eprintln!("{}: {e}", path.display());
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link planted in the output folder must not lead the text elsewhere.
+    #[test]
+    fn links_are_not_followed() {
+        let dir = std::env::temp_dir().join(format!("blitzpdf-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, out) = (dir.join("own"), dir.join("a.txt"));
+        std::fs::write(&own, "mine").unwrap();
+        std::os::unix::fs::symlink(&own, &out).unwrap();
+        std::fs::write(dir.join("a.pdf"), "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page>>endobj\ntrailer<</Root 1 0 R>>").unwrap();
+        assert!(batch(dir.as_os_str(), &[dir.join("a.pdf").as_os_str()], 1));
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+        assert!(std::fs::symlink_metadata(&out).unwrap().is_file());
+        // Nothing half done is left, not even when writing fails.
+        assert!(write_file(&out, |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn output_names() {
+        let n = |f: &[&str]| names(&f.iter().map(OsStr::new).collect::<Vec<_>>());
+        assert_eq!(n(&["x/a.pdf", "y/a.PDF", "b", "../../etc/passwd", "a.pdf"]), ["x_a.txt", "y_a.txt", "b.txt", "passwd.txt", "a.txt"]);
+        for name in n(&["..", "/", "../..", "a/..", "", "a/", "x/../a.pdf", "y/../a.pdf"]) {
+            assert!(!name.contains('/') && name.ends_with(".txt") && name != "..", "{name}");
         }
     }
 }

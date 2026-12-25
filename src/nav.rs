@@ -22,7 +22,7 @@ pub(crate) struct Nav<'d> {
     pages: Vec<&'d [u8]>,
     named: HashMap<Vec<u8>, &'d [u8]>,
     /// Object numbers of layers that are switched off.
-    pub hidden: Vec<u32>,
+    pub hidden: HashSet<u32>,
     /// Strings in encrypted files are encrypted too; not supported yet.
     readable: bool,
 }
@@ -60,7 +60,7 @@ impl<'d> Nav<'d> {
             index: list.iter().enumerate().map(|(k, p)| (p.0, k)).collect(),
             pages: list.iter().map(|p| p.1.dict).collect(),
             named: HashMap::new(),
-            hidden: Vec::new(),
+            hidden: HashSet::new(),
             readable: !doc.encrypted(),
         };
         if let Some(d) = doc.get(root, b"Dests") {
@@ -70,7 +70,7 @@ impl<'d> Nav<'d> {
             nav.name_tree(d);
         }
         let off = doc.get(root, b"OCProperties").and_then(|o| doc.get(o, b"D")).and_then(|d| doc.get(d, b"OFF"));
-        nav.hidden = off.map_or(Vec::new(), |a| lex::array(a).filter_map(|x| Some(lex::reference(x, 0)?.0)).collect());
+        nav.hidden = off.map_or(HashSet::new(), |a| lex::array(a).filter_map(|x| Some(lex::reference(x, 0)?.0)).collect());
         nav
     }
 
@@ -80,13 +80,14 @@ impl<'d> Nav<'d> {
             if !seen.insert(d.as_ptr()) || seen.len() > MANY || self.named.len() > MANY {
                 continue;
             }
-            if let Some(a) = self.doc.get(d, b"Names") {
+            // Any number of nodes may share one list.
+            if let Some(a) = self.doc.get(d, b"Names").filter(|a| self.doc.spend(8 * lex::skip(a, 0))) {
                 let mut it = lex::array(a);
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
                     self.named.insert(key(k), v);
                 }
             }
-            if let Some(k) = self.doc.get(d, b"Kids") {
+            if let Some(k) = self.doc.get(d, b"Kids").filter(|k| self.doc.spend(8 * lex::skip(k, 0))) {
                 stack.extend(lex::array(k).map(|x| self.doc.resolve(x)));
             }
         }
@@ -130,18 +131,28 @@ impl<'d> Nav<'d> {
     pub fn links(&self, page: &'d [u8], m: &[f32; 6]) -> Vec<Link> {
         let mut out = Vec::new();
         for a in self.doc.get(page, b"Annots").into_iter().flat_map(lex::array).take(MANY) {
+            if !self.doc.spend(512) {
+                break;
+            }
             let a = self.doc.resolve(a);
             if self.doc.get(a, b"Subtype").and_then(lex::name) != Some(b"Link") {
                 continue;
             }
             let Some(r) = self.doc.get(a, b"Rect").and_then(|r| rect(self.doc, r)) else { continue };
-            let uri = self.doc.get(a, b"A").and_then(|x| self.doc.get(x, b"URI")).filter(|_| self.readable).map(text);
+            let uri = self.doc.get(a, b"A").and_then(|x| self.doc.get(x, b"URI")).filter(|_| self.readable).and_then(|u| self.kept(u));
             let target = self.target(a);
-            if uri.is_some() || target.is_some() {
+            if (uri.is_some() || target.is_some()) && self.doc.hold(size_of::<Link>()) {
                 out.push(Link { bbox: carry(m, &r), uri, target });
             }
         }
         out
+    }
+
+    /// A string of the file as text that stays: paid for, as many places may
+    /// refer to the same long one.
+    fn kept(&self, v: &[u8]) -> Option<String> {
+        let n = lex::skip(v, 0);
+        (self.doc.spend(8 * n) && self.doc.hold(2 * n)).then(|| text(v))
     }
 
     pub fn outline(&self) -> Vec<Heading> {
@@ -157,7 +168,7 @@ impl<'d> Nav<'d> {
                 continue;
             }
             let d = self.doc.obj(n);
-            let title = self.doc.get(d, b"Title").map_or(String::new(), text);
+            let title = self.doc.get(d, b"Title").and_then(|t| self.kept(t)).unwrap_or_default();
             let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
             out.push(Heading { title, level, target: self.target(d) });
             if let Some((n, _)) = lex::get(d, b"Next").and_then(|x| lex::reference(x, 0)) {
@@ -193,7 +204,7 @@ impl<'d> Nav<'d> {
             let v = doc.resolve(v);
             match v.first() {
                 Some(b'[') => {
-                    if !doc.spend(lex::skip(v, 0)) {
+                    if !doc.spend(16 * lex::skip(v, 0)) {
                         break;
                     }
                     stack.extend(lex::array(v).map(|x| (x, page, role)));
@@ -203,7 +214,7 @@ impl<'d> Nav<'d> {
                     if let (Some(m), Some(p)) = (doc.get(v, b"MCID").and_then(lex::num), on) {
                         out.insert((p, m as i32), String::from_utf8_lossy(role).into_owned());
                     }
-                    let mut own = doc.get(v, b"S").and_then(lex::name).unwrap_or(role);
+                    let mut own = doc.get(v, b"S").and_then(lex::name).map_or(role, |n| &n[..n.len().min(128)]);
                     for _ in 0..8 {
                         match map.get(own) {
                             Some(r) if *r != own => own = r,

@@ -148,6 +148,9 @@ impl Interp<'_, '_> {
         } else {
             i = lex::unescape(&b[..end], i, &mut s);
         }
+        if m.cmap.cost() > 0 && !self.doc.spend(m.cmap.cost() * s.len()) {
+            s.clear();
+        }
         let left = end - i.min(end) + s.len();
         self.sync(r);
         self.make_room(left);

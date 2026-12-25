@@ -202,10 +202,24 @@ pub struct CMap {
 
 /// What reading an embedded CMap may cost: codes assigned.
 type Fuel = u32;
+const FUEL: Fuel = 1 << 20;
 
 impl CMap {
     fn identity(vert: bool) -> CMap {
         CMap { space: Cow::Borrowed(&[(2, 0, 0xffff)]), first: [2; 256], form: 0, vert, coll: None, map: None }
+    }
+
+    /// About how many bytes it takes beside the predefined ones.
+    pub fn memory(&self) -> usize {
+        match &self.map {
+            Some(Cow::Owned(m)) => 1024 + 512 * m.pages.len() + 12 * m.far.capacity(),
+            _ => 0,
+        }
+    }
+
+    /// What `next` costs per byte, in units of `Doc::spend`, beyond the usual.
+    pub fn cost(&self) -> usize {
+        if self.space.len() > 8 && self.first.contains(&0) { self.space.len() } else { 0 }
     }
 
     /// Is this Identity, the case that needs no CMap at all?
@@ -228,7 +242,10 @@ impl CMap {
 
     /// From an /Encoding entry: a name or a reference to a stream.
     pub fn load(doc: &Doc, enc: &[u8], widths: bool) -> Option<CMap> {
-        let mut c = CMap::open(doc, enc, widths, 0, &mut (1 << 20))?;
+        let mut fuel = FUEL;
+        let c = CMap::open(doc, enc, widths, 0, &mut fuel);
+        doc.spend(8 * (FUEL - fuel) as usize);
+        let mut c = c?;
         c.index();
         Some(c)
     }
