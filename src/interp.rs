@@ -1421,13 +1421,17 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         let mut over = None;
+        // Where the string before began, in thousandths from the start of the run.
+        let mut before = 0f32;
         let mut i = start + 1;
 while i < end {
             match b[i] {
                 b'(' | b'<' => {
-                    // A number that takes the pen back past the last glyph is a
+                    // A number that takes the pen back past the string before is a
                     // jump, which right-to-left text needs to know about.
-                    let jumped = self.track && gap * down < -160.0 && r.n != 0;
+                    let here = r.w as f32 + kern;
+                    let jumped = self.track && r.n != 0 && (here - before) * down < -100.0;
+                    before = if jumped { 0.0 } else { here };
                     if jumped {
                         self.advance(&r, kern, gap);
                         (r.w, r.n, r.sp, kern, self.moved) = (0, 0, 0, 0.0, true);
