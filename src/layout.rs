@@ -913,8 +913,8 @@ impl<'d> Reader<'d, '_> {
         let cell = |v: f32| (v / 2.0).floor() as i32;
         let here = self.out.chars.len() as u32;
         let (cx, cy) = (cell(x), cell(y));
-        for gx in cell(x - near)..=cell(x + near).min(cell(x - near) + 8) {
-            for gy in cell(y - near)..=cell(y + near).min(cell(y - near) + 8) {
+        for gx in cell(x - near)..=cell(x + near).min(cell(x - near).saturating_add(8)) {
+            for gy in cell(y - near)..=cell(y + near).min(cell(y - near).saturating_add(8)) {
                 if let Some(&k) = self.places.get(&(ch, gx, gy)) {
                     if let Some(c) = self.out.chars.get_mut(k as usize) {
                         if c.ch == ch && (c.x0 - x).abs() < near && (c.y - y).abs() < near && (c.size - size).abs() < near {
@@ -1078,6 +1078,34 @@ fn spread(all: &mut [Char]) {
         }
         for k in 1..n {
             c[k].gap = if c[k].x0 - c[k - 1].x1 > usual + 0.146 * first.size { Gap::Space } else { Gap::None };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-page file with this content, without an index: `Doc` finds the objects.
+    fn page(content: &str) -> Vec<u8> {
+        format!(
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>endobj\n\
+             5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n\
+             4 0 obj<</Length {}>>stream\n{content}\nendstream endobj\ntrailer<</Root 1 0 R>>\n",
+            content.len()
+        )
+        .into_bytes()
+    }
+
+    /// Text placed beyond what an i32 can count, on every side.
+    #[test]
+    fn places_far_away() {
+        for v in ["99999999999", "-99999999999", "4294967290", "340282350000000000000000000000000000000"] {
+            for at in [format!("{v} 700"), format!("50 {v}"), format!("{v} {v}")] {
+                let l = layout(&page(&format!("BT /F 12 Tf {at} Td (ab) Tj ET")), 1).ok().unwrap();
+                assert_eq!(l.pages[0].chars.iter().map(|c| c.ch).collect::<String>(), "ab", "{at}");
+            }
         }
     }
 }

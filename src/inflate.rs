@@ -38,7 +38,8 @@ const DBAD: u64 = DEXC | 1 << 14;
 
 /// Room the loop needs per turn: 2 literals + 258 + one oversized copy.
 const SLACK: usize = 384;
-/// Input bytes one turn may touch: 3 fills, each moving on by at most 7. The
+/// Input bytes one turn may touch: up to 4 fills, which all together move on by
+/// no more than the bits used (at most 15 bytes) before the last reads its 8. The
 /// assembly fills only once per turn and may go `NEAR - 8` bytes further.
 const NEAR: usize = 24;
 const PAD: usize = 96;
@@ -443,17 +444,23 @@ impl St<'_, '_> {
     }
 }
 
-/// SAFETY: 32 bytes readable at `s` and writable at `d`.
+/// Copies `size_of::<T>()` bytes. As `MaybeUninit`, since a short match near
+/// the end of the output is copied with bytes behind it that nobody wrote yet;
+/// those are overwritten later, or never counted as output.
+/// SAFETY: so many bytes are in bounds at `s` and at `d`.
+#[inline(always)]
+unsafe fn copy_as<T>(s: *const u8, d: *mut u8) {
+    use std::mem::MaybeUninit;
+    (d as *mut MaybeUninit<T>).write_unaligned((s as *const MaybeUninit<T>).read_unaligned());
+}
+/// SAFETY: 32 bytes in bounds at `s` and writable at `d`.
 #[inline(always)]
 unsafe fn copy32(s: *const u8, d: *mut u8) {
-    // Intrinsics: a plain array copy also spills to the stack.
+    // As a vector: a plain array copy also spills to the stack.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        use std::arch::x86_64::*;
-        _mm256_storeu_si256(d as *mut __m256i, _mm256_loadu_si256(s as *const __m256i));
-    }
+    copy_as::<std::arch::x86_64::__m256i>(s, d);
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    (d as *mut [u8; 32]).write_unaligned((s as *const [u8; 32]).read_unaligned());
+    copy_as::<[u8; 32]>(s, d);
 }
 
 /// Matches that overlap or are longer than the inline copy.
@@ -466,7 +473,7 @@ unsafe fn copy(mut dst: *mut u8, off: usize, len: usize) {
     macro_rules! by {
         ($n:expr) => {
             while dst < end {
-                (dst as *mut [u8; $n]).write_unaligned((s as *const [u8; $n]).read_unaligned());
+                copy_as::<[u8; $n]>(s, dst);
                 dst = dst.add($n);
                 s = s.add($n);
             }
@@ -640,10 +647,13 @@ fn block<const RUNS: bool>(st: &mut St, lit: &[u64; LN], dist: &[u64; DN]) -> En
         };
     }
     // SAFETY (whole loop): the check on top guarantees 8 readable bytes for
-    // each fill (in the pad, `p` is at most 8 beyond the real bytes then, and
-    // the assembly stops at 15 beyond; that is < PAD) and SLACK writable
-    // bytes, more than one turn can use. Root indices are masked below the array sizes; subtable starts were bounds
-    // checked by `long_codes`. A match only starts once `off` was checked.
+    // each fill, and SLACK writable bytes, more than one turn can use. In the
+    // pad there are at most 30 real bytes. `near_end` lets `p` go on from 8
+    // behind them, a turn adds at most 3 * 7, and the first fill of the
+    // assembly, which comes before its own check, another 7: the last read
+    // ends 44 behind them, below PAD. Root indices are masked below the array
+    // sizes; subtable starts were bounds checked by `long_codes`. A match only
+    // starts once `off` was checked.
     unsafe {
         loop {
             #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "bmi2"))]
@@ -1036,6 +1046,9 @@ impl St<'_, '_> {
         if n < want { None } else { Some(()) }
     }
 }
+
+#[cfg(test)]
+mod hostile;
 
 #[cfg(test)]
 mod tests {

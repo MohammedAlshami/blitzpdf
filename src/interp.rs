@@ -1252,7 +1252,7 @@ impl<'d, 's> Interp<'d, 's> {
         if l == LONG as usize {
             self.emit_long(f, e, left, r);
         } else {
-            debug_assert!(self.room(r) >= 8);
+            debug_assert!(self.room(r) >= 8 && l <= 5);
             // SAFETY: `make_room` keeps at least 128 spare bytes; `l <= 5`.
             unsafe {
                 (r.op as *mut u64).write_unaligned(e.to_le());

@@ -47,7 +47,12 @@ impl Map {
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         missing::catch();
-        // SAFETY: fresh private read-only mapping; only `drop` ends it.
+        // SAFETY: fresh private read-only mapping; only `drop` ends it. What
+        // Rust cannot promise is that no other program writes to the file
+        // meanwhile. The bytes are never trusted for that reason: offsets and
+        // lengths taken from them are checked where they are used, and that the
+        // output is UTF-8 is checked in our own copy. So such a change may mix
+        // up the text, but nothing worse.
         let data = unsafe {
             let p = mmap(std::ptr::null_mut(), n, 1, 2, file.as_raw_fd(), 0);
             if p as isize == -1 {
