@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>blitzpdf: PDF text extractor in Rust</title>
+<meta name="description" content="blitzpdf is a PDF text extractor written in Rust with no dependencies.">
+<link rel="icon" href="data:,">
+<style>
+@font-face { font-family: "Mona Sans"; src: url("mona-sans-var.woff2") format("woff2"); font-weight: 200 900; font-stretch: 75% 125%; font-display: swap; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: #ffffff; color: #111111; -webkit-text-size-adjust: 100%; }
+body { font: 500 18px/1.55 "Mona Sans", Arial, sans-serif; max-width: 1040px; margin: 0 auto; padding: 88px 40px 140px; }
+h1 { font-size: clamp(56px, 14vw, 152px); font-weight: 850; line-height: .95; letter-spacing: -.045em; }
+h2 { font-size: clamp(30px, 5vw, 46px); font-weight: 800; line-height: 1.1; letter-spacing: -.025em; margin-bottom: 36px; }
+section { margin-top: 136px; }
+p { max-width: 640px; }
+p + p { margin-top: 18px; }
+a { color: #111111; text-decoration: underline #ff4d00 3px; text-underline-offset: 5px; }
+a:hover { text-decoration-color: #111111; }
+a:focus-visible, pre:focus-visible { outline: 3px solid #ff4d00; outline-offset: 4px; }
+.lead { font-size: clamp(21px, 3vw, 28px); font-weight: 600; line-height: 1.35; margin: 36px 0 32px; }
+video { display: block; width: 100%; aspect-ratio: 16 / 9; margin-top: 88px; background: #ffffff; }
+.row { margin-top: 26px; }
+.row div { display: flex; justify-content: space-between; gap: 20px; font-weight: 700; }
+.row span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row i { display: block; height: 30px; min-width: 2px; margin-top: 6px; background: #b8b8b8; }
+.row.ours i { background: #ff4d00; }
+pre { font: 500 15px/1.75 ui-monospace, Menlo, Consolas, monospace; overflow-x: auto; margin: 28px 0; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
+.warn { font-weight: 800; font-size: 22px; line-height: 1.4; }
+dl { margin-top: 48px; display: grid; grid-template-columns: 240px 1fr; gap: 22px 32px; }
+dt { font-weight: 800; }
+dd { max-width: 560px; }
+@media (max-width: 640px) {
+  body { font-size: 17px; padding: 48px 22px 88px; }
+  section { margin-top: 92px; }
+  video { margin-top: 56px; }
+  pre { font-size: 13px; }
+  dl { grid-template-columns: 1fr; gap: 4px; }
+  dd { margin-bottom: 20px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>blitzpdf</h1>
+  <p class="lead">blitzpdf is a program and Rust library that extracts the text from PDF files, with no dependencies.</p>
+  <p><a href="https://github.com/MohammedAlshami/blitzpdf">Source code on GitHub</a></p>
+</header>
+
+<main>
+  <video controls playsinline preload="metadata" src="blitzpdf.mp4" aria-label="Video: blitzpdf reads 10,000 papers, 196,416 pages, in 7.5 seconds">
+    <a href="blitzpdf.mp4">Watch the video</a>
+  </video>
+
+  <section>
+    <h2>Benchmark</h2>
+    <p>Time to read 10,000 academic papers, 196,416 pages, on all cores of a laptop. A shorter bar is better.</p>
+    <div id="bench"></div>
+    <noscript><p>The chart needs JavaScript. The results are also in the <a href="https://github.com/MohammedAlshami/blitzpdf#benchmarks">README</a>.</p></noscript>
+  </section>
+
+  <section>
+    <h2>How it was tested</h2>
+    <p>Computer: AMD Ryzen 7 4800H laptop, 8 cores, 15 GB RAM, Linux 6.8, in normal use, on 26 December 2026.</p>
+    <p>Papers: 10,000 academic PDFs picked at random, 31 GB. They were in memory, so disk speed is not included.</p>
+    <p>Task: read every page and write one text file per paper. Papers went in groups of 200. Each group was read once by each reader, taking turns, and the times were added up.</p>
+    <p>Programs: pypdfium2 5.16.0 (PDFium), PyMuPDF 2.3, Poppler 26.12.0 and pdfboss 2.18.2, each with its fastest setup of 8 or 16 workers. PDFium, MuPDF and pdfboss were called from Python.</p>
+    <p>One paper: Poppler was stopped on it after 60 seconds, which is in its time. pdfboss was also slow on that group. Without that group, blitzpdf was still at least 11 times as fast as every other reader.</p>
+    <p>On one core, with nine public PDFs, blitzpdf was 10 to 24 times as fast as the next fastest reader.</p>
+  </section>
+
+  <section>
+    <h2>Install</h2>
+    <p>You need <a href="https://rustup.rs">Rust</a> and an x86-64 CPU with AVX2, which most have had since 2013. It is developed and tested on Linux.</p>
+<pre tabindex="0"><code>git clone https://github.com/MohammedAlshami/blitzpdf
+cd blitzpdf
+cargo build --release</code></pre>
+    <p>Then extract the text of a file:</p>
+<pre tabindex="0"><code>target/release/blitzpdf file.pdf > file.txt</code></pre>
+    <p>To use it as a library, add this to <code>Cargo.toml</code>:</p>
+<pre tabindex="0"><code>[dependencies]
+blitzpdf = { git = "https://github.com/MohammedAlshami/blitzpdf" }</code></pre>
+    <p>The <a href="https://github.com/MohammedAlshami/blitzpdf#quick-start">README</a> has the other options, and the setting that turns on the fast code in your own project.</p>
+  </section>
+
+  <section>
+    <h2>Limits</h2>
+    <p class="warn">This is early software. Do not use it on PDFs from people you do not trust yet: specially made files can still crash or hang it.</p>
+    <dl>
+      <dt>Scanned PDFs</dt><dd>No text comes out. That needs OCR, which is not planned.</dd>
+      <dt>Files that need a password</dt><dd>Not supported. They give a clear error.</dd>
+      <dt>Arabic and Hebrew</dt><dd>Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms.</dd>
+      <dt>Tables</dt><dd>Only those with a caption ("Table 3 ..."), in English.</dd>
+      <dt>Headings, Markdown</dt><dd>Not produced.</dd>
+      <dt>ARM, macOS, Windows</dt><dd>Not tested. Windows does not build.</dd>
+    </dl>
+  </section>
+
+  <section>
+    <p><a href="https://github.com/MohammedAlshami/blitzpdf">github.com/MohammedAlshami/blitzpdf</a></p>
+    <p>MIT license.</p>
+  </section>
+</main>
+
+<script>
+// Seconds for 10,000 papers, all cores.
+const BENCH = [
+  { name: "blitzpdf", s: 7.5, text: "7.5 s", ours: true },
+  { name: "pdfboss", s: 105.3, text: "1 min 45 s" },
+  { name: "PDFium", s: 124.6, text: "2 min 5 s" },
+  { name: "MuPDF", s: 130.9, text: "2 min 11 s" },
+  { name: "Poppler", s: 270.4, text: "4 min 30 s" },
+];
+const max = Math.max(...BENCH.map(b => b.s));
+for (const b of BENCH) {
+  const row = document.createElement("div"), head = document.createElement("div");
+  const name = document.createElement("span"), value = document.createElement("span"), bar = document.createElement("i");
+  row.className = b.ours ? "row ours" : "row";
+  name.textContent = b.name;
+  value.textContent = b.text;
+  bar.style.width = 100 * b.s / max + "%";
+  head.append(name, value);
+  row.append(head, bar);
+  document.getElementById("bench").append(row);
+}
+</script>
+</body>
+</html>
