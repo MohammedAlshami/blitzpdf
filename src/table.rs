@@ -6,6 +6,25 @@
 //! white strips that (nearly) no row crosses.
 
 use crate::layout::{Char, Gap, Kind, Page, Shape};
+use std::cell::Cell as Shared;
+
+/// Steps left for one page. Captions are compared with lines and lines with
+/// words, so a page that has a hundred thousand of each would never be done;
+/// a real one uses less than a hundredth of this.
+struct Fuel(Shared<usize>);
+
+impl Fuel {
+    fn new(p: &Page) -> Fuel {
+        Fuel(Shared::new(20_000_000 + 100 * (p.chars.len() + p.shapes.len())))
+    }
+    /// False once all is used up.
+    fn take(&self, n: usize) -> bool {
+        self.0.set(self.0.get().saturating_sub(n));
+        self.0.get() > 0
+    }
+}
+/// No table has more columns than this.
+const COLS: usize = 1000;
 
 #[derive(Clone, Debug)]
 pub struct Cell {
@@ -103,10 +122,13 @@ fn words(chars: &[Char]) -> Vec<Word> {
 }
 
 /// Words on one baseline (give or take a script), left to right.
-fn rows(mut w: Vec<Word>) -> Vec<Row> {
+fn rows(mut w: Vec<Word>, fuel: &Fuel) -> Vec<Row> {
     w.sort_by(|a, b| b.size.total_cmp(&a.size));
     let mut lines: Vec<(f32, f32, Vec<Word>)> = Vec::new();
     for w in w {
+        if !fuel.take(lines.len()) {
+            break;
+        }
         let near = |l: &(f32, f32, Vec<Word>)| {
             // A script sits up to half a line away, but only beside its base.
             let small = w.size < 0.85 * l.1;
@@ -256,10 +278,14 @@ fn side(p: &Page) -> i32 {
     let all = words(&p.chars);
     let (h, _) = rules(&p.shapes);
     let mut n = 0;
-    for c in captions(&all) {
+    let fuel = Fuel::new(p);
+    for c in captions(&all, &fuel) {
+        if !fuel.take(h.len()) {
+            break;
+        }
         let over = |r: &&Rule| r.x1 - r.x0 > 60.0 && r.x0 < c.x0 + 40.0 && r.x1 > c.x0 + 40.0;
         // Right above, with nothing in between; or below the rest of the caption.
-        let up = h.iter().filter(over).any(|r| r.y < c.y - 0.5 * c.size && c.y - r.y < 3.2 * c.size && !all.iter().any(|w| w.y > r.y + 1.0 && w.y < c.y - 0.5 * c.size && w.x0 < r.x1 && w.x1 > r.x0));
+        let up = h.iter().filter(over).any(|r| r.y < c.y - 0.5 * c.size && c.y - r.y < 3.2 * c.size && fuel.take(all.len()) && !all.iter().any(|w| w.y > r.y + 1.0 && w.y < c.y - 0.5 * c.size && w.x0 < r.x1 && w.x1 > r.x0));
         let down = h.iter().filter(over).any(|r| r.y > c.y && r.y - c.y < 6.0 * c.size);
         n += down as i32 - up as i32;
     }
@@ -294,11 +320,14 @@ struct Caption {
     size: f32,
 }
 
-fn captions(all: &[Word]) -> Vec<Caption> {
+fn captions(all: &[Word], fuel: &Fuel) -> Vec<Caption> {
     let mut captions: Vec<Caption> = Vec::new();
     for (k, w) in all.iter().enumerate() {
         if !(w.text.starts_with("Tab") || w.text.starts_with("TAB")) {
             continue;
+        }
+        if !fuel.take(2 * all.len()) {
+            break;
         }
         // The words after it on the same line, as they were drawn.
         let mut text = w.text.clone();
@@ -331,18 +360,22 @@ fn captions(all: &[Word]) -> Vec<Caption> {
 fn upright(p: &Page, under: bool) -> Vec<Table> {
     let all = words(&p.chars);
     let (h, v) = rules(&p.shapes);
-    let captions = captions(&all);
+    let fuel = Fuel::new(p);
+    let captions = captions(&all, &fuel);
     let mut out: Vec<Table> = Vec::new();
     for (k, c) in captions.iter().enumerate() {
+        if !fuel.take(captions.len() + 4 * h.len()) {
+            break;
+        }
         let others: Vec<f32> = captions.iter().enumerate().filter(|(j, o)| *j != k && o.x0 < c.x1.max(c.x0 + 60.0) && o.x1 > c.x0 - 10.0).map(|(_, o)| o.y).collect();
         let below = others.iter().copied().filter(|&y| y > c.y + 2.0).fold(p.height, f32::min);
         let above = others.iter().copied().filter(|&y| y < c.y - 2.0).fold(0.0, f32::max);
-        let look = |up: bool| ruled(c, &h, &all, if up { above } else { below }, up);
+        let look = |up: bool| ruled(c, &h, &all, if up { above } else { below }, up, &fuel);
         let found = look(under)
             .or_else(|| look(!under))
-            .or_else(|| beside(c, &h, &all))
+            .or_else(|| beside(c, &h, &all, &fuel))
             .map(|(b, lines)| (b, Some(lines)))
-            .or_else(|| open(c, &all, below).map(|b| (b, None)));
+            .or_else(|| open(c, &all, below, &fuel).map(|b| (b, None)));
         if std::env::var_os("BLITZ_TABLES").is_some() {
             eprintln!("caption {:?} at {:.0},{:.0}: {:?}", c.text, c.x0, c.y, found);
         }
@@ -350,7 +383,7 @@ fn upright(p: &Page, under: bool) -> Vec<Table> {
         if out.iter().any(|t| overlap(&t.bbox, &b) > 0.5) {
             continue;
         }
-        if let Some(t) = build(c, b, &lines.unwrap_or_default(), &h, &v, &all) {
+        if let Some(t) = build(c, b, &lines.unwrap_or_default(), &h, &v, &all, &fuel) {
             out.push(t);
         }
     }
@@ -366,7 +399,10 @@ fn overlap(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     w * h / ((a[2] - a[0]) * (a[3] - a[1])).min((b[2] - b[0]) * (b[3] - b[1])).max(1.0)
 }
 
-fn inside(all: &[Word], b: &[f32; 4]) -> Vec<Word> {
+fn inside(all: &[Word], b: &[f32; 4], fuel: &Fuel) -> Vec<Word> {
+    if !fuel.take(all.len()) {
+        return Vec::new();
+    }
     all.iter().filter(|w| w.y > b[1] && w.y <= b[3] + 0.2 * w.size && (w.x0 + w.x1) / 2.0 > b[0] - 2.0 && (w.x0 + w.x1) / 2.0 < b[2] + 2.0).cloned().collect()
 }
 
@@ -380,7 +416,7 @@ fn prose(r: &[Row], width: f32) -> bool {
 
 /// The table marked by lines next to a caption: its box and the heights of the
 /// lines that go all the way across.
-fn ruled(c: &Caption, h: &[Rule], all: &[Word], limit: f32, up: bool) -> Option<([f32; 4], Vec<f32>)> {
+fn ruled(c: &Caption, h: &[Rule], all: &[Word], limit: f32, up: bool, fuel: &Fuel) -> Option<([f32; 4], Vec<f32>)> {
     let wide = |r: &Rule| r.x1 - r.x0 > 60.0;
     let ok = |r: &Rule| {
         let right_side = if up { r.y < c.y - 0.5 * c.size && r.y > limit } else { r.y > c.y - 0.2 * c.size && r.y < limit };
@@ -392,17 +428,17 @@ fn ruled(c: &Caption, h: &[Rule], all: &[Word], limit: f32, up: bool) -> Option<
     if far > if up { 40.0 } else { 16.0 * c.size } {
         return None;
     }
-    chain(first, h.iter().filter(|r| ok(r) && if up { r.y < first.y - 1.0 } else { r.y > first.y + 1.0 }).collect(), all, up)
+    chain(first, h.iter().filter(|r| ok(r) && if up { r.y < first.y - 1.0 } else { r.y > first.y + 1.0 }).collect(), all, up, fuel)
 }
 
 /// A narrow caption in the margin with the table to its right.
-fn beside(c: &Caption, h: &[Rule], all: &[Word]) -> Option<([f32; 4], Vec<f32>)> {
+fn beside(c: &Caption, h: &[Rule], all: &[Word], fuel: &Fuel) -> Option<([f32; 4], Vec<f32>)> {
     let first = h.iter().find(|r| (r.y - c.y).abs() < 2.5 * c.size && r.x0 > c.x1 - 4.0 && r.x0 < c.x1 + 60.0 && r.x1 - r.x0 > 120.0)?;
-    chain(first, h.iter().filter(|r| r.y > first.y + 1.0).collect(), all, false)
+    chain(first, h.iter().filter(|r| r.y > first.y + 1.0).collect(), all, false, fuel)
 }
 
 /// Goes from line to line of the same width as long as a table lies between.
-fn chain(first: &Rule, mut next: Vec<&Rule>, all: &[Word], up: bool) -> Option<([f32; 4], Vec<f32>)> {
+fn chain(first: &Rule, mut next: Vec<&Rule>, all: &[Word], up: bool, fuel: &Fuel) -> Option<([f32; 4], Vec<f32>)> {
     let same = |r: &Rule| (r.x0 - first.x0).abs() < 14.0 && (r.x1 - first.x1).abs() < 14.0;
     if up {
         next.reverse();
@@ -410,7 +446,7 @@ fn chain(first: &Rule, mut next: Vec<&Rule>, all: &[Word], up: bool) -> Option<(
     let mut ys = vec![first.y];
     for r in next.into_iter().filter(|r| same(r)) {
         let (a, b) = (ys[ys.len() - 1].min(r.y), ys[ys.len() - 1].max(r.y));
-        let part = rows(inside(all, &[first.x0, a, first.x1, b]));
+        let part = rows(inside(all, &[first.x0, a, first.x1, b], fuel), fuel);
         // After head and body the table may be over, and the next line of this
         // width be the foot of the page: there only cells will do.
         let wordy = part.iter().filter(|r| r.parts.iter().all(|p| p.words.len() >= 5 && p.text.len() > 28)).count();
@@ -420,16 +456,16 @@ fn chain(first: &Rule, mut next: Vec<&Rule>, all: &[Word], up: bool) -> Option<(
         ys.push(r.y);
     }
     ys.sort_by(f32::total_cmp);
-    if ys.len() < 2 || rows(inside(all, &[first.x0, ys[0], first.x1, ys[ys.len() - 1]])).len() < 2 {
+    if ys.len() < 2 || rows(inside(all, &[first.x0, ys[0], first.x1, ys[ys.len() - 1]], fuel), fuel).len() < 2 {
         return None;
     }
     Some(([first.x0, ys[0], first.x1, ys[ys.len() - 1]], ys))
 }
 
 /// A table without lines: rows of several parts right below the caption.
-fn open(c: &Caption, all: &[Word], limit: f32) -> Option<[f32; 4]> {
+fn open(c: &Caption, all: &[Word], limit: f32, fuel: &Fuel) -> Option<[f32; 4]> {
     let zone = [c.x0 - 6.0, c.y + 0.3 * c.size, c.x1.max(c.x0 + 180.0) + 6.0, limit.min(c.y + 600.0)];
-    let list = rows(inside(all, &zone));
+    let list = rows(inside(all, &zone, fuel), fuel);
     let mut from = None;
     let mut b = [f32::MAX, 0.0, f32::MIN, 0.0];
     let (mut last, mut misses, mut n) = (c.y, 0, 0);
@@ -456,11 +492,12 @@ fn open(c: &Caption, all: &[Word], limit: f32) -> Option<[f32; 4]> {
     (n >= 3).then(|| [b[0], from.unwrap_or(0.0), b[2], b[3]])
 }
 
-fn build(c: &Caption, b: [f32; 4], lines: &[f32], h: &[Rule], v: &[(f32, f32, f32)], all: &[Word]) -> Option<Table> {
-    let mut list = rows(inside(all, &b));
+fn build(c: &Caption, b: [f32; 4], lines: &[f32], h: &[Rule], v: &[(f32, f32, f32)], all: &[Word], fuel: &Fuel) -> Option<Table> {
+    let mut list = rows(inside(all, &b, fuel), fuel);
     // A caption inside its own box is not a row.
     list.retain(|r| !((r.y - c.y).abs() < 1.0 && b[1] < c.y));
-    if list.len() < 2 {
+    // Each line of text is compared with every line drawn, a few times over.
+    if list.len() < 2 || !fuel.take(list.len().saturating_mul(3 * h.len() + lines.len())) {
         return None;
     }
     // Headings end at the second full line, if there is something above it.
@@ -548,7 +585,9 @@ fn split_at(p: Part, cuts: &[f32]) -> Vec<Part> {
 /// Where to cut between columns: strips hardly any row crosses.
 fn columns(body: &[Row], b: &[f32; 4], v: &[(f32, f32, f32)]) -> Option<Vec<f32>> {
     const FINE: f32 = 2.0; // steps per point
-    let width = ((b[2] - b[0]).max(1.0) * FINE).ceil() as usize + 1;
+    // Pages end at 14,400 points, 200 inches.
+    let width = Some(b[2] - b[0]).filter(|w| *w < 100_000.0)?;
+    let width = (width.max(1.0) * FINE).ceil() as usize + 1;
     // Lines with one part only (group headings, notes) say nothing.
     let many: Vec<&Row> = body.iter().filter(|r| r.parts.len() >= 2).collect();
     let used: Vec<&Row> = if many.len() >= 2 { many } else { body.iter().collect() };
@@ -610,7 +649,7 @@ fn columns(body: &[Row], b: &[f32; 4], v: &[(f32, f32, f32)]) -> Option<Vec<f32>
         }
     }
     cuts.sort_by(f32::total_cmp);
-    (!cuts.is_empty()).then_some(cuts)
+    (!cuts.is_empty() && cuts.len() < COLS).then_some(cuts)
 }
 
 /// Which lines of text begin a new row, and which go on with the one before.

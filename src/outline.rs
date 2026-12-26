@@ -99,7 +99,7 @@ impl Program {
                     let said = name.and_then(text_of).or_else(|| self.base.map(|b| b[code as usize & 255] as u32).filter(|&u| u != 0));
                     t.gid(code, said)?
                 };
-                t.outline(g, 0)
+                t.outline(g, 0, &mut 256)
             }
             Kind::Cff(c) => {
                 let g = if self.wide {
@@ -287,11 +287,14 @@ impl TrueType {
             .or_else(|| found(&self.unicode, c))
     }
 
-    fn outline(&self, g: usize, depth: usize) -> Option<Outline> {
+    /// `parts`: how many more glyphs may be put together to make this one. A
+    /// limit on depth is not enough, as each may be made of 32 others.
+    fn outline(&self, g: usize, depth: usize, parts: &mut usize) -> Option<Outline> {
         let b = &self.b;
-        if g >= self.count || depth > 5 {
+        if g >= self.count || depth > 5 || *parts == 0 {
             return None;
         }
+        *parts -= 1;
         let at = |k: usize| if self.long { be(b, self.loca + 4 * k, 4) } else { be(b, self.loca + 2 * k, 2).map(|v| 2 * v) };
         let (from, to) = (self.glyf + at(g)?, self.glyf + at(g + 1)?);
         if to <= from {
@@ -327,7 +330,7 @@ impl TrueType {
                     [1.0, 0.0, 0.0, 1.0]
                 };
                 let (dx, dy) = if flags & 2 != 0 { (dx / self.em, dy / self.em) } else { (0.0, 0.0) };
-                for p in self.outline(g, depth + 1)? {
+                for p in self.outline(g, depth + 1, parts)? {
                     out.push(p.into_iter().map(|(x, y)| (x * m[0] + y * m[2] + dx, x * m[1] + y * m[3] + dy)).collect());
                 }
                 if flags & 0x20 == 0 {
@@ -857,7 +860,8 @@ impl Type1 {
             let (n, e) = lex::uint(&plain, lex::ws(&plain, at))?;
             let word = lex::ws(&plain, e);
             let s = lex::token_end(&plain, word + 1) + 1;
-            (s + n <= plain.len()).then_some((s, s + n))
+            let end = s.checked_add(n)?;
+            (end <= plain.len()).then_some((s, end))
         };
         let mut i = lex::find(&plain, b"/Subrs", 0).unwrap_or(chars);
         while i < chars {
@@ -1048,6 +1052,31 @@ impl Run1<'_> {
             self.st.clear();
         }
         Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encrypt(b: &[u8], mut key: u16) -> Vec<u8> {
+        let one = |&c: &u8| {
+            let v = c ^ (key >> 8) as u8;
+            key = (v as u16).wrapping_add(key).wrapping_mul(52845).wrapping_add(22719);
+            v
+        };
+        b.iter().map(one).collect()
+    }
+
+    /// A length of 2^64 - 1 is what `uint` makes of too many digits: the end
+    /// must not come before the start.
+    #[test]
+    fn type1_lengths() {
+        for (n, glyphs) in [("3", 1), ("18446744073709551615", 0), ("99999999999999999999999", 0), ("4000", 0)] {
+            let body = format!("xxxx/CharStrings 1 dict dup begin\n/A {n} RD abc ND end");
+            let font = [&b"%!PS\n/Encoding 256 array\ndup 65 /A put\nreadonly def\ncurrentfile eexec "[..], &encrypt(body.as_bytes(), 55665)].concat();
+            assert_eq!(Type1::new(font).map_or(0, |t| t.glyphs.len()), glyphs, "{n}");
+        }
     }
 }
 

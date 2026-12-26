@@ -39,12 +39,33 @@ bash race/check.sh tmp/ref tmp                 # must show no DIFF, no ABORT, "0
 
 If your change alters the text on purpose, `check.sh` shows `DIFF`: explain why the new text is better.
 
-After touching parsing or `unsafe` code, also run the damaged-file test:
+### Hostile files
+
+After touching parsing or `unsafe` code, also run these. Each prints how many files are bad, and that must be 0.
 
 ```bash
-mkdir -p target/h && cargo build
+cargo build --release --bins --example fuzz
+python3 tools/hostile/bombs.py target/release/blitzpdf target/release/layout   # small files that cost much
+python3 tools/hostile/mutate.py target/pack 20000 7                            # 20,000 damaged PDFs from number 7 on
+target/release/examples/fuzz target/pack                                       # read in every way there is
+
+mkdir -p target/h && cargo build                                               # damaged index tables, compared with a reference
 python3 tools/hostile/hostile.py tmp/ref target/release/blitzpdf target/debug/blitzpdf 1000
 ```
+
+With `rustup toolchain install nightly --profile minimal`, AddressSanitizer finds reads and writes outside a buffer that happen to do
+no harm. It cannot see into the assembly of `inflate.rs`; without AVX2 the plain Rust version of that loop runs, so test both:
+
+```bash
+RUSTFLAGS="-Zsanitizer=address -C target-cpu=x86-64" cargo +nightly run --release --example fuzz \
+  --target x86_64-unknown-linux-gnu --target-dir target/asan target/pack 60
+```
+
+Two rules keep files from multiplying work:
+
+- **Whoever walks, pays.** Anything a file can ask for again and again (a dictionary, a list, a font by reference) is paid for with
+  `Doc::spend(bytes)`, or `Doc::walked` where it is nearly always short. What stays in memory asks `Doc::hold(bytes)` first.
+- **Found a new way? Write the file first**: a function in `tools/hostile/bombs.py`. Watch it fail, then fix it.
 
 ## Measuring
 

@@ -395,9 +395,6 @@ fn code(b: &[u8]) -> u32 {
     b.iter().fold(0, |a, &c| a << 8 | c as u32)
 }
 
-/// Most mappings read from one table. Codes have two bytes, so real tables
-/// stay far below; ranges written to be expanded over and over do not.
-
 /// Calls `f(code, packed text, "")` for each mapping of a ToUnicode CMap, or
 /// `f(code, 0, text)` if the text is too long to pack. Returns the work done.
 fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
@@ -417,6 +414,8 @@ fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
 }
 /// Most assignments that ranges, however many, can lead to: there are 65536
 /// two-byte codes, but a few bytes of a hostile file could ask for billions.
+/// Most mappings read from one table. Codes have two bytes, so real tables
+/// stay far below; ranges written to be expanded over and over do not.
 const FUEL: usize = 1 << 20;
 
 fn cmap_block(b: &[u8], mut i: usize, mut range: bool, fuel: &mut usize, f: &mut impl FnMut(u32, u64, &str)) -> usize {
@@ -453,8 +452,10 @@ fn cmap_block(b: &[u8], mut i: usize, mut range: bool, fuel: &mut usize, f: &mut
                     continue;
                 }
                 n = 0;
-                let last = if range { a[1].min(a[0].saturating_add((*fuel as u32).min(0xffff))) } else { a[0] };
-                *fuel -= last.saturating_sub(a[0]) as usize;
+                // Every code of a range gets a copy of a long text.
+                let each = if hex.is_some() { 1 } else { 1 + d.len() / 2 };
+                let last = if range { a[1].min(a[0].saturating_add(((*fuel / each) as u32).min(0xffff))) } else { a[0] };
+                *fuel -= last.saturating_sub(a[0]) as usize * each;
                 match hex {
                     Some((u, 4)) => {
                         let mut u = u as u16;
@@ -602,7 +603,7 @@ pub(crate) fn cff_index(b: &[u8], i: usize) -> Option<Index> {
     if n == 0 {
         return Some((0, 0, 0, i + 2));
     }
-    let sz = be(b, i + 2, 1)?;
+    let sz = be(b, i + 2, 1).filter(|n| (1..=4).contains(n))?;
     let base = i + 3 + (n + 1) * sz - 1;
     Some((n, sz, i + 3, base + be(b, i + 3 + n * sz, sz)?))
 }
@@ -751,13 +752,15 @@ fn contains(h: &[u8], n: &[u8]) -> bool {
 }
 
 /// The values of a few keys in one pass; as with `lex::get`, the first counts.
-fn gather<'a, const N: usize>(d: &'a [u8], keys: [&[u8]; N]) -> [Option<&'a [u8]>; N] {
+fn gather<'a, const N: usize>(doc: &Doc, d: &'a [u8], keys: [&[u8]; N]) -> [Option<&'a [u8]>; N] {
     let mut r = [None; N];
-    for (k, v) in lex::dict(d) {
+    let mut it = lex::dict(d);
+    for (k, v) in it.by_ref() {
         if let Some(p) = keys.iter().position(|x| *x == k) {
             r[p] = r[p].or(Some(v));
         }
     }
+    doc.walked(it.at());
     r
 }
 
@@ -809,16 +812,18 @@ fn with_buf<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     POOL.set(p);
     b.clear();
     let r = f(&mut b);
-    let mut p = POOL.take();
-    p.push(b);
-    POOL.set(p);
+    if b.capacity() <= 1 << 24 {
+        let mut p = POOL.take();
+        p.push(b);
+        POOL.set(p);
+    }
     r
 }
 
 impl Font {
     pub fn load(doc: &Doc, d: &[u8]) -> Font {
         crate::span!(3);
-        let mut f = Font {
+        let empty = || Font {
             one: Box::new([0; 256]),
             w: [0; 256],
             plain: [0; 16],
@@ -832,7 +837,8 @@ impl Font {
             space: 146.0,
             late: None,
         };
-        let v = gather(d, [
+        let mut f = empty();
+        let v = gather(doc, d, [
             b"Subtype", b"ToUnicode", b"DescendantFonts", b"FontDescriptor", b"BaseFont", b"Encoding",
             b"Widths", b"FirstChar", b"FontMatrix",
         ]);
@@ -853,13 +859,23 @@ impl Font {
                 f.load_simple(doc, sub, &v, tu);
             }
         });
-        f
+        // Fonts are kept, and a few bytes can ask for a table of megabytes.
+        let n = f.memory();
+        doc.spend(n);
+        if doc.hold(n) { f } else { empty() }
+    }
+
+    /// About how many bytes it takes.
+    fn memory(&self) -> usize {
+        let codes = self.codes.as_ref().map_or(0, |c| c.cmap.memory() + 2048 * c.text.1.len() + 17 * c.far.capacity());
+        4096 + 2048 * self.two.len() + codes + self.long.iter().map(|t| 24 + t.len()).sum::<usize>()
     }
 
     fn load_simple(&mut self, doc: &Doc, sub: &[u8], v: &[Option<&[u8]>; 9], tu: &[u8]) {
         let &[_, _, _, desc, base_font, enc, ws, first, matrix] = v;
         let long = &mut self.long;
         let base_font = base_font.and_then(lex::name).unwrap_or(b"");
+        let base_font = &base_font[..base_font.len().min(256)];
         let symbol = contains(base_font, b"Symbol");
         let mut t = [UNSET; 256];
         let work = cmap(tu, |c, p, s| {
@@ -878,9 +894,9 @@ impl Font {
         match enc {
             Some(e) if e.starts_with(b"/") => base = named(lex::name(e)),
             Some(e) => {
-                let [b, diff] = gather(e, [b"BaseEncoding", b"Differences"]).map(|v| v.map(|v| doc.resolve(v)));
+                let [b, diff] = gather(doc, e, [b"BaseEncoding", b"Differences"]).map(|v| v.map(|v| doc.resolve(v)));
                 base = named(b.and_then(lex::name));
-                if let Some(b) = diff {
+                if let Some(b) = diff.filter(|b| doc.walked(8 * lex::skip(b, 0))) {
                     let strong = t;
                     differences(b, |c, s, e| {
                         if c < 256 && strong[c] == UNSET {
@@ -909,7 +925,7 @@ impl Font {
         } else {
             let default = if sub == b"TrueType" { &T_WIN } else { &T_STD };
             let unset = t.iter().filter(|&&t| t == UNSET).count();
-            let file = if unset > 0 { font_file(desc) } else { (None, None) };
+            let file = if unset > 0 { font_file(doc, desc) } else { (None, None) };
             if file == (None, None) {
                 default
             } else {
@@ -990,7 +1006,7 @@ impl Font {
         self.hi = vec![0; 256];
         let desc = desc.and_then(|a| lex::array(a).next());
         let cid = desc.map_or(&b"<<>>"[..], |x| doc.resolve(x));
-        let v = gather(cid, [b"DW", b"W", b"FontDescriptor", b"CIDSystemInfo", b"DW2", b"W2", b"CIDToGIDMap"]);
+        let v = gather(doc, cid, [b"DW", b"W", b"FontDescriptor", b"CIDSystemInfo", b"DW2", b"W2", b"CIDToGIDMap"]);
         let gids = v[6].and_then(|g| lex::reference(g, 0));
         let [dw, w, fd, info, dw2, w2, _] = v.map(|v| v.map(|v| doc.resolve(v)));
         self.coll = info.and_then(|i| doc.get(i, b"Ordering")).and_then(|o| {
@@ -1027,7 +1043,7 @@ impl Font {
 
         let mut some = false;
         let mut codes = self.codes.take();
-        cmap(tu, |c, p, s| {
+        let work = cmap(tu, |c, p, s| {
             some = true;
             let t = if s.is_empty() { p } else { intern(s, &mut self.long) };
             match &mut codes {
@@ -1035,8 +1051,8 @@ impl Font {
                 None => self.set_text(c, t),
             }
         });
+        doc.spend(32 * work);
         let form = codes.as_ref().map_or(0, |c| c.cmap.form);
-       
         self.codes = codes;
         if some || form != 0 {
             return;
@@ -1071,7 +1087,12 @@ impl Font {
         while let (Some(a), Some(b)) = (it.next(), it.next()) {
             let a = lex::num(a).unwrap_or(0.0) as usize;
             if b.starts_with(b"[") {
-                for (k, v) in lex::array(b).step_by(1 + more).enumerate() {
+                // The same long array may be named a thousand times.
+                for (k, v) in lex::array(b).step_by(1 + more).enumerate().take(65536) {
+                    if fuel == 0 {
+                        return;
+                    }
+                    fuel -= 1;
                     set(a.saturating_add(k), lex::num(doc.resolve(v)).unwrap_or(default));
                 }
             } else if let Some(v) = it.next().and_then(lex::num) {
@@ -1089,15 +1110,17 @@ impl Font {
 
     /// No text mapping given: CID -> glyph id -> character via the font itself.
     fn ask_program(&mut self, doc: &Doc, fd: Option<&[u8]>, gids: Option<(u32, usize)>) {
-        let [tt, cff] = gather(fd.unwrap_or(b""), [b"FontFile2", b"FontFile3"]);
+        let [tt, cff] = gather(doc, fd.unwrap_or(b""), [b"FontFile2", b"FontFile3"]);
         let Some((n, _)) = tt.or(cff).and_then(|v| lex::reference(v, 0)) else { return };
         let mut b = Vec::new();
         doc.stream(n, &mut b, usize::MAX);
         // By glyph id; 0 is none.
         let mut text = vec![0u64];
+        let mut work = 0;
         if b.first() == Some(&1) && tt.is_none() {
             let long = &mut self.long;
             cff_names(&b, |g, name| {
+                work += 4;
                 text.resize(g as usize + 1, 0);
                 text[g as usize] = glyph(name, 0, name.len(), long);
             });
@@ -1107,6 +1130,7 @@ impl Font {
             let odd = |c: u32| matches!(c, 0..=31 | 0xa0 | 0xad | 0x2e80..=0x2fdf | 0xe000..=0xfaff | 0xfffd..=0xffff);
             let mut chars = Vec::new();
             truetype_cmap(&b, |g, c| {
+                work += 1;
                 let g = g as usize & 0xffff;
                 if g >= chars.len() {
                     chars.resize(g + 1, 0);
@@ -1120,6 +1144,7 @@ impl Font {
                 _ => 0,
             }));
         }
+        doc.spend(8 * work + 2 * text.len());
         let mut set = |cid: u32, g: usize| {
             if let Some(&t) = text.get(g).filter(|&&t| t != 0) {
                 self.set_text(cid, t);
@@ -1139,8 +1164,8 @@ impl Font {
 }
 
 /// Object numbers of the /FontFile (Type 1) and /FontFile3 (CFF).
-fn font_file(desc: Option<&[u8]>) -> (Option<u32>, Option<u32>) {
-    let [t1, cff] = gather(desc.unwrap_or(b""), [b"FontFile", b"FontFile3"]);
+fn font_file(doc: &Doc, desc: Option<&[u8]>) -> (Option<u32>, Option<u32>) {
+    let [t1, cff] = gather(doc, desc.unwrap_or(b""), [b"FontFile", b"FontFile3"]);
     let file = |v: Option<&[u8]>| Some(lex::reference(v?, 0)?.0);
     (file(t1), file(cff))
 }

@@ -13,7 +13,34 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("serve.html");
+/// Bytes of PDFs in memory at any time, over all requests.
 const MAX: usize = 2 << 30;
+static HELD: AtomicUsize = AtomicUsize::new(0);
+/// Requests answered at the same time.
+const OPEN: usize = 32;
+static NOW: AtomicUsize = AtomicUsize::new(0);
+/// Files in one request.
+const FILES: usize = 100_000;
+/// The page needs nothing from elsewhere, may not be framed by another site,
+/// and could send nothing out even if something in a PDF got to run in it.
+const POLICY: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+    connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+    X-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\n";
+
+/// Part of a common limit, given back when dropped.
+struct Share(&'static AtomicUsize, usize);
+impl Share {
+    fn of(all: &'static AtomicUsize, n: usize, most: usize) -> Option<Share> {
+        let old = all.fetch_add(n, Relaxed);
+        let s = Share(all, n);
+        (n <= most && old <= most - n).then_some(s)
+    }
+}
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Relaxed);
+    }
+}
 /// PDFium is not thread-safe; this many processes served it best here.
 const PDFIUM: u32 = 8;
 
@@ -60,6 +87,9 @@ fn batch(files: &[&[u8]], one_core: bool) -> (f64, Vec<Got>) {
 /// Takes the files of a `/batch` body apart.
 fn split(body: &[u8]) -> Option<Vec<&[u8]>> {
     let n = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
+    if n > FILES {
+        return None;
+    }
     let sizes = body.get(4..n.checked_mul(8)?.checked_add(4)?)?;
     let mut rest = &body[4 + sizes.len()..];
     let mut files = Vec::with_capacity(n);
@@ -121,7 +151,7 @@ fn reply(s: &mut TcpStream, status: &str, kind: &str, extra: &str, body: &[u8]) 
     write!(
         s,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{extra}Connection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{POLICY}{extra}Connection: close\r\n\r\n",
         body.len()
     )?;
     s.write_all(body)
@@ -129,6 +159,11 @@ fn reply(s: &mut TcpStream, status: &str, kind: &str, extra: &str, body: &[u8]) 
 
 fn handle(mut s: TcpStream) -> std::io::Result<()> {
     s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let busy = b"Too much to do at once. Try again in a moment.";
+    let Some(_one) = Share::of(&NOW, 1, OPEN) else {
+        return reply(&mut s, "503 Service Unavailable", "text/plain", "", busy);
+    };
     let mut r = BufReader::new(s.try_clone()?);
     let mut head = Vec::new();
     // Request line and headers, 32 KB at most.
@@ -159,6 +194,9 @@ fn handle(mut s: TcpStream) -> std::io::Result<()> {
     if n == 0 || n > MAX {
         return reply(&mut s, "400 Bad Request", text, "", b"Send PDFs of up to 2 GB in total.");
     }
+    let Some(_room) = Share::of(&HELD, n, MAX) else {
+        return reply(&mut s, "503 Service Unavailable", text, "", busy);
+    };
     if header("expect").is_some() {
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
@@ -205,5 +243,61 @@ fn main() {
         std::thread::spawn(move || {
             let _ = handle(s);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer to a request, as text.
+    fn ask(request: &[u8]) -> String {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        c.write_all(request).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        handle(l.accept().unwrap().0).unwrap();
+        let mut b = Vec::new();
+        c.read_to_end(&mut b).unwrap();
+        String::from_utf8_lossy(&b).into_owned()
+    }
+
+    #[test]
+    fn only_this_computer() {
+        for (head, ok) in [
+            ("Host: localhost:4100", true),
+            ("Host: 127.0.0.1:4100\r\nOrigin: http://127.0.0.1:4100", true),
+            // Another name that leads here (DNS rebinding), and none at all.
+            ("Host: evil.example:4100", false),
+            ("Host: localhost.evil.example", false),
+            ("X: y", false),
+            // Another site, or another server on this computer.
+            ("Host: localhost:4100\r\nOrigin: http://evil.example", false),
+            ("Host: localhost:4100\r\nOrigin: http://localhost:3000", false),
+            ("Host: localhost:4100\r\nOrigin: null", false),
+        ] {
+            let a = ask(format!("GET / HTTP/1.1\r\n{head}\r\n\r\n").as_bytes());
+            assert_eq!(a.starts_with("HTTP/1.1 200"), ok, "{head}");
+            assert!(ok || a.starts_with("HTTP/1.1 403"), "{head}");
+            assert!(a.contains("frame-ancestors 'none'") && a.contains("nosniff"));
+        }
+    }
+
+    #[test]
+    fn limits() {
+        let post = |n: &str, body: &[u8]| ask(&[format!("POST /batch HTTP/1.1\r\nHost: localhost\r\nContent-Length: {n}\r\n\r\n").as_bytes(), body].concat());
+        for n in ["0", "-1", "x", "99999999999999999999", "3000000000"] {
+            assert!(post(n, b"").starts_with("HTTP/1.1 400"), "{n}");
+        }
+        // Fewer files than promised, sizes beyond the end, too many files.
+        for body in [&b"\x01"[..], b"\x02\0\0\0\x01\0\0\0\0\0\0\0a", b"\x01\0\0\0\xff\xff\xff\xff\xff\xff\xff\xffa", b"\xff\xff\xff\xffa"] {
+            assert!(post(&body.len().to_string(), body).starts_with("HTTP/1.1 400"));
+        }
+        assert!(split(&[&(FILES as u32 + 1).to_le_bytes()[..], &vec![0; 8 * FILES + 8]].concat()).is_none());
+        let full = Share::of(&HELD, MAX - 5, MAX).unwrap();
+        assert!(post("9", b"").starts_with("HTTP/1.1 503"));
+        drop(full);
+        assert!(post("9", b"").starts_with("HTTP/1.1 400"));
+        assert_eq!(HELD.load(Relaxed), 0);
     }
 }

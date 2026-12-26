@@ -65,6 +65,7 @@ enum Kind {
 fn kind(c: char) -> Kind {
     match c as u32 {
         0x660..=0x669 | 0x6f0..=0x6f9 => Kind::Digit,
+        0x66b | 0x66c => Kind::Other,
         0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc | 0x10800..=0x10fff | 0x1e800..=0x1efff => Kind::Right,
         0x30..=0x39 => Kind::Digit,
         _ if c.is_alphabetic() => Kind::Left,

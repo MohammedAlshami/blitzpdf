@@ -132,9 +132,10 @@ fn skip_groups(b: &[u8], at: usize, end: usize) -> (usize, usize) {
 }
 
 /// `i` is just past `BI`: where the inline image ends (just past `EI`), or `end`
-/// if that cannot be told yet.
+/// if that cannot be told yet. No `EI` before `poor` looks like the end of an
+/// image; the first that might pass is taken there, without looking further.
 #[inline(never)]
-fn image_end(b: &[u8], mut i: usize, end: usize, last: bool) -> usize {
+fn image_end(b: &[u8], mut i: usize, end: usize, last: bool, poor: &mut usize) -> usize {
     let b = &b[..end];
     let (mut bits, mut comps, mut size, mut raw) = (8, 0, [0usize; 2], true);
     let mut k = loop {
@@ -205,8 +206,12 @@ fn image_end(b: &[u8], mut i: usize, end: usize, last: bool) -> usize {
         }
         if blank && second.is_none() {
             second = Some(e + 2);
+            if e < *poor {
+                return e + 2;
+            }
         }
     }
+    *poor = end;
     second.unwrap_or(end)
 }
 
@@ -314,6 +319,12 @@ pub struct Interp<'d, 's> {
     long_left: usize,
     /// Open /ActualText span: output length at its start, nesting, the text.
     actual: Option<(usize, u32, String)>,
+    /// Were glyphs shown since the /ActualText span began?
+    showed: bool,
+    /// Output length when it was last paid for, and whether the document has
+    /// had its share of memory: then nothing more is read.
+    kept: usize,
+    full: bool,
 }
 
 /// A PDF text string: UTF-16 or UTF-8 with a mark, else (nearly) Latin-1.
@@ -479,6 +490,9 @@ impl<'d, 's> Interp<'d, 's> {
             found: Vec::new(),
             long_left: 1 << 24,
             actual: None,
+            showed: false,
+            kept: start,
+            full: !doc.hold(0),
         };
         let mut cur = Cur::new(p.resources, 0);
         it.clip_to_page(p.dict);
@@ -505,6 +519,14 @@ impl<'d, 's> Interp<'d, 's> {
         if it.track {
             it.reading_order();
         }
+        it.keep();
+    }
+
+    /// Pays for the memory of the text written since it was last called.
+    fn keep(&mut self) {
+        let n = self.out.len().saturating_sub(self.kept);
+        self.kept = self.out.len();
+        self.full |= !self.doc.hold(n);
     }
 
     /// The entry `name` of a resource category such as /Font.
@@ -513,9 +535,10 @@ impl<'d, 's> Interp<'d, 's> {
         let k = match self.found.iter().position(|f| f.key == key) {
             Some(k) => k,
             None => {
-                let dict = self.doc.get(res, kind).unwrap_or(b"");
+                let (dict, walked) = lex::look_up(res, kind);
+                let dict = dict.map_or(&b""[..], |d| self.doc.resolve(d));
                 let dict = &dict[..lex::skip(dict, 0)];
-                if !self.doc.spend(64 + 8 * dict.len()) {
+                if !self.doc.spend(64 + walked + 8 * dict.len()) {
                     return None;
                 }
                 let index = (dict.len() > 2048).then(|| {
@@ -579,7 +602,8 @@ impl<'d, 's> Interp<'d, 's> {
     fn load_font(&mut self, f: &'d [u8]) -> *const Font {
         let num = lex::reference(f, 0).map_or(0, |r| r.0);
         let hit = self.sc.fonts.iter().position(|x| x.0 == num && num != 0);
-        if hit.is_some_and(|k| k > 64 && !self.doc.spend(k)) {
+        // Even a font that is not read takes a few kilobytes.
+        if !self.doc.spend(hit.map_or(self.sc.fonts.len(), |k| k / 64 * 64)) {
             return std::ptr::null();
         }
         let k = hit.unwrap_or_else(|| {
@@ -612,12 +636,13 @@ impl<'d, 's> Interp<'d, 's> {
     #[inline(never)]
     fn settle_slow(&mut self, b: &[u8]) {
         self.note_end();
-        for k in self.st.lo..self.st.hi {
-            let m = match self.mats.get(k as usize) {
-                Some(m) => *m,
-                None => matrix_back(b, self.pending[k as usize] as usize),
-            };
-            self.st.ctm = mul(&m, &self.st.ctm);
+        // Kept once read: a `Q` may bring the same ones back any number of
+        // times, and a number may be as long as the window.
+        for k in self.mats.len()..self.st.hi as usize {
+            self.mats.push(matrix_back(b, self.pending[k] as usize));
+        }
+        for m in &self.mats[self.st.lo as usize..self.st.hi as usize] {
+            self.st.ctm = mul(m, &self.st.ctm);
         }
         self.st.lo = self.st.hi;
     }
@@ -626,6 +651,7 @@ impl<'d, 's> Interp<'d, 's> {
     /// and the history the decoder needs, drop the rest.
     fn slide(&mut self, cur: &mut Cur<'d>, buf: &mut Vec<u8>, base: usize) -> Option<usize> {
         self.run(buf, cur, false);
+        self.keep();
         let end = buf.len();
         let mut from = end.saturating_sub(HIST).min(tokens_back(buf, cur.i));
         if end > HUGE {
@@ -661,7 +687,8 @@ impl<'d, 's> Interp<'d, 's> {
     }
 
     fn scan<const LAST: bool>(&mut self, b: &[u8], end: usize, cur: &mut Cur<'d>) {
-        if end > u32::MAX as usize {
+        if end > u32::MAX as usize || self.full {
+            cur.i = end;
             return;
         }
         let (res, depth) = (cur.res, cur.depth);
@@ -669,6 +696,7 @@ impl<'d, 's> Interp<'d, 's> {
         let quick = &mut cur.quick;
         let mut no_skip = 0; // `q` before this offset is known to hold text
         let mut no_dict = 0; // `<<` before this offset is known to be unclosed
+        let mut no_end = 0; // `EI` before this offset is known to be a poor one
         let (mut in_text, mut i) = (cur.in_text, cur.i);
         self.make_room(end - i.min(end));
         // Whatever ends at or after `safe` might continue in the next window.
@@ -733,7 +761,13 @@ impl<'d, 's> Interp<'d, 's> {
                     while REG[b[i] as usize] {
                         i += 1;
                     }
-                    if self.actual.is_some() {
+                    if self.actual.is_none() && b[at..i] == *b"BDC" {
+                        if !LAST && i >= safe {
+                            i = at;
+                            break;
+                        }
+                        self.named_properties(res, b, at);
+                    } else if self.actual.is_some() {
                         if !LAST && i >= safe {
                             i = at;
                             break;
@@ -793,6 +827,12 @@ impl<'d, 's> Interp<'d, 's> {
                     }
                 }
                 CM => {
+                    if self.st.hi - self.st.lo >= 64 {
+                        // Applied, they need not be remembered.
+                        self.settle(b);
+                        self.st.hi = stack.last().map_or(0, |s| s.hi);
+                        self.st.lo = self.st.hi;
+                    }
                     self.pending.truncate(self.st.hi as usize);
                     self.mats.truncate(self.st.hi as usize);
                     self.pending.push(at as u32);
@@ -846,7 +886,7 @@ impl<'d, 's> Interp<'d, 's> {
                 }
                 BI => {
                     // Inline image: binary data up to a free-standing EI.
-                    i = image_end(b, i, end, LAST);
+                    i = image_end(b, i, end, LAST, &mut no_end);
                     if !LAST && i >= safe {
                         i = at;
                         break;
@@ -885,10 +925,43 @@ impl<'d, 's> Interp<'d, 's> {
             None => {
                 if let Some(v) = lex::get(&b[i..e], b"ActualText") {
                     self.actual = Some((self.out.len(), 0, text_string(v)));
+                    self.showed = false;
                 }
             }
         }
         k + 3
+    }
+
+    /// `/Tag /Name BDC`, with the `BDC` at `at`: opens a span if the named
+    /// properties have an /ActualText.
+    #[cold]
+    fn named_properties(&mut self, res: &'d [u8], b: &[u8], at: usize) {
+        let mut e = at;
+        while e > 0 && lex::is_ws(b[e - 1]) {
+            e -= 1;
+        }
+        let mut s = e;
+        while s > 0 && e - s < 128 && lex::is_reg(b[s - 1]) {
+            s -= 1;
+        }
+        if s == 0 || s == e || b[s - 1] != b'/' {
+            return;
+        }
+        let name = &b[s..e];
+        let Some(v) = self.find(res, b"Properties", name).or_else(|| self.find_hard(res, b"Properties", name)) else { return };
+        let d = match lex::reference(v, 0) {
+            Some((n, _)) => self.doc.obj(n),
+            None => v,
+        };
+        // Looking through it is work, and a file can ask for it again and again.
+        let d = &d[..lex::skip(d, 0)];
+        if !self.doc.spend(d.len()) {
+            return;
+        }
+        if let Some(v) = lex::get(d, b"ActualText") {
+            self.actual = Some((self.out.len(), 0, text_string(v)));
+            self.showed = false;
+        }
     }
 
     /// Marked-content operators inside an /ActualText span.
@@ -920,8 +993,15 @@ impl<'d, 's> Interp<'d, 's> {
             }
             return self.out.truncate(at);
         }
+        // It is in reading order; what is on the page is turned around later.
+        let text = rtl::glyph_text(&text).unwrap_or(text);
         // Nothing visible (or nothing to say): what is there is good enough.
-        let Some(lead) = seg.iter().position(|b| shown(&b)) else { return };
+        let lead = match seg.iter().position(|b| shown(&b)) {
+            Some(k) => k,
+            // Glyphs the font gives no meaning to still are what the text says.
+            None if self.showed && self.seen && !text.trim().is_empty() => seg.len(),
+            None => return,
+        };
         if text.is_empty() || seg.iter().filter(shown).eq(text.as_bytes().iter().filter(shown)) {
             return;
         }
@@ -937,14 +1017,16 @@ impl<'d, 's> Interp<'d, 's> {
         if self.active.contains(&n) {
             return;
         }
+        // A page can call for one picture a million times, and it may take a
+        // walk over megabytes to see that it is none of our business.
+        if !doc.spend(64) {
+            return;
+        }
         let d = doc.obj(n);
-        match lex::get(d, b"Subtype") {
-            Some(s) if lex::name(s) == Some(b"Form") => {}
-            Some(_) => return,
-            None => {
-                doc.spend(4 * lex::skip(d, 0)); // unclosed: that was a long walk
-                return;
-            }
+        let (kind, walked) = lex::look_up(d, b"Subtype");
+        doc.spend(walked);
+        if kind.and_then(lex::name) != Some(b"Form") {
+            return;
         }
         let mut buf = self.sc.content.pop().unwrap_or_default();
         buf.clear();
@@ -1252,7 +1334,7 @@ impl<'d, 's> Interp<'d, 's> {
         if l == LONG as usize {
             self.emit_long(f, e, left, r);
         } else {
-            debug_assert!(self.room(r) >= 8);
+            debug_assert!(self.room(r) >= 8 && l <= 5);
             // SAFETY: `make_room` keeps at least 128 spare bytes; `l <= 5`.
             unsafe {
                 (r.op as *mut u64).write_unaligned(e.to_le());
@@ -1285,6 +1367,7 @@ impl<'d, 's> Interp<'d, 's> {
         self.adv += ((r.w as f32 + kern) * em + r.n as f32 * s.tc + r.sp as f32 * s.tw) * th;
         self.tail = gap * em * th;
         self.dirty = true;
+        self.showed |= r.n != 0;
     }
 
     /// The current font, detached from `self`.
@@ -1371,10 +1454,21 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         let mut over = None;
+        // Where the string before began, in thousandths from the start of the run.
+        let mut before = 0f32;
         let mut i = start + 1;
 while i < end {
             match b[i] {
                 b'(' | b'<' => {
+                    // A number that takes the pen back past the string before is a
+                    // jump, which right-to-left text needs to know about.
+                    let here = r.w as f32 + kern;
+                    let jumped = self.track && r.n != 0 && (here - before) * down < -100.0;
+                    before = if jumped { 0.0 } else { here };
+                    if jumped {
+                        self.advance(&r, kern, gap);
+                        (r.w, r.n, r.sp, kern, self.moved) = (0, 0, 0, 0.0, true);
+                    }
                     if self.moved {
                         self.note_end();
                         // A leading kern shifts where the run really starts.
