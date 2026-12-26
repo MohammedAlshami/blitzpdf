@@ -376,7 +376,7 @@ fn upright(p: &Page, under: bool) -> Vec<Table> {
             .or_else(|| beside(c, &h, &all, &fuel))
             .map(|(b, lines)| (b, Some(lines)))
             .or_else(|| open(c, &all, below, &fuel).map(|b| (b, None)));
-        if std::env::var_os("BLITZ_TABLES").is_some() {
+        if std::env::var_os("ROMAPDF_TABLES").is_some() {
             eprintln!("caption {:?} at {:.0},{:.0}: {:?}", c.text, c.x0, c.y, found);
         }
         let Some((b, lines)) = found else { continue };

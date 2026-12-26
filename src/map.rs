@@ -159,7 +159,7 @@ mod tests {
     /// is zeros, and `whole` sees it; the file opened again is whole.
     #[test]
     fn cut_short() {
-        let dir = std::env::temp_dir().join(format!("blitzpdf-map-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("romapdf-map-{}", std::process::id()));
         let path = dir.join("a.pdf");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

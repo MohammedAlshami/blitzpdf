@@ -23,7 +23,7 @@ for k,(f,simple) in kinds.items():
     from families import subprocess as sp
     t=[9e9,9e9]
     for _ in range(9):
-        with open("/tmp/blitz_bench.lock","w") as l:
+        with open("/tmp/romapdf_bench.lock","w") as l:
             fcntl.flock(l,fcntl.LOCK_EX)
             for q,b in enumerate((sys.argv[2],sys.argv[1])): t[q]=min(t[q],float(sp.run(["taskset","-c","6",b,P,"-t","1","--bench","12"],capture_output=True,text=True).stdout.split()[0]))
     o=[sp.run([b,P],capture_output=True).stdout for b in(sys.argv[2],sys.argv[1])]

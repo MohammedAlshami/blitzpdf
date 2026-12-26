@@ -1,17 +1,17 @@
 [package]
-name = "blitzpdf-ffi"
-version = "0.2.0"
+name = "romapdf-ffi"
+version = "0.3.0"
 edition = "2021"
 publish = false
-description = "The C interface of blitzpdf, for the Python and npm packages"
+description = "The C interface of romapdf, for the Python and npm packages"
 license = "MIT"
 
 [lib]
-name = "blitzpdf_ffi"
+name = "romapdf_ffi"
 crate-type = ["cdylib"]
 
 [dependencies]
-blitzpdf = { path = "../.." }
+romapdf = { path = "../.." }
 
 [profile.release]
 opt-level = 3

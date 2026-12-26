@@ -5,7 +5,7 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS=None; pymupdf.TOOLS.mupdf_display_errors(False)
 fs=[l.split("\t")[0].strip() for l in open(sys.argv[1]) if l.strip()]; random.Random(int(sys.argv[3])).shuffle(fs); c=collections.Counter(); bad=[]
 for f in fs[:int(sys.argv[2])]:
-    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~/blitz-tmp")) as t:
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~/romapdf-tmp")) as t:
         o=subprocess.run(["target/release/layout",f,"images",t],capture_output=True,timeout=120).stdout.decode(); d=pymupdf.open(f)
         mu={i[0] for p in d for i in p.get_images(full=True)}; got=set()
         for l in o.split("\n"):

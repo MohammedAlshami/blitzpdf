@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { extract } from "blitzpdf";
+import { extract } from "romapdf";
 
 export default function Page() {
   const [text, setText] = useState("");

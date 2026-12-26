@@ -47,15 +47,15 @@ async function read(source, what) {
   const data = await bytesOf(source);
   const lib = await load();
   try {
-    const at = lib.blitz_alloc(data.length) >>> 0;
+    const at = lib.romapdf_alloc(data.length) >>> 0;
     if (!at) throw new PDFError("not enough memory for this file");
     new Uint8Array(lib.memory.buffer, at, data.length).set(data);
-    const reply = lib.blitz_read(at, data.length, what, 1);
-    lib.blitz_release(at, data.length);
-    const from = lib.blitz_data(reply) >>> 0;
-    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(lib.memory.buffer, from, lib.blitz_len(reply)));
-    const ok = lib.blitz_ok(reply), pages = lib.blitz_pages(reply);
-    lib.blitz_free(reply);
+    const reply = lib.romapdf_read(at, data.length, what, 1);
+    lib.romapdf_release(at, data.length);
+    const from = lib.romapdf_data(reply) >>> 0;
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(lib.memory.buffer, from, lib.romapdf_len(reply)));
+    const ok = lib.romapdf_ok(reply), pages = lib.romapdf_pages(reply);
+    lib.romapdf_free(reply);
     if (lib.memory.buffer.byteLength > LARGE) instance = undefined;
     if (!ok) throw new PDFError(text);
     return { text, pages };

@@ -1,7 +1,7 @@
 """Very fast PDF text extraction.
 
-    import blitzpdf
-    doc = blitzpdf.extract("paper.pdf")     # a path, bytes, or an open file
+    import romapdf
+    doc = romapdf.extract("paper.pdf")     # a path, bytes, or an open file
     doc.text                                # all text
     for page in doc: print(page)            # page by page
 """
@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterable, Iterator, List, Sequence, Tuple, Union
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Document", "PDFError", "Table", "extract", "extract_many", "tables"]
 
 Source = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, BinaryIO]
@@ -72,9 +72,9 @@ _Done = ctypes.CFUNCTYPE(None, ctypes.c_size_t, ctypes.c_void_p)
 def _load() -> ctypes.CDLL:
     here = Path(__file__).parent
     end = {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
-    lib = _open(here / f"_blitzpdf{end}")
-    fast = here / f"_blitzpdf_v3{end}"
-    if fast.exists() and lib.blitz_fast() and not os.environ.get("BLITZPDF_PLAIN"):
+    lib = _open(here / f"_romapdf{end}")
+    fast = here / f"_romapdf_v3{end}"
+    if fast.exists() and lib.romapdf_fast() and not os.environ.get("ROMAPDF_PLAIN"):
         return _open(fast)
     return lib
 
@@ -83,7 +83,7 @@ def _open(path: Path) -> ctypes.CDLL:
     try:
         lib = ctypes.CDLL(str(path))
     except OSError as e:
-        raise ImportError(f"blitzpdf has no library for this system: {e}") from e
+        raise ImportError(f"romapdf has no library for this system: {e}") from e
     size, ptr = ctypes.c_size_t, ctypes.c_void_p
     for name, back, args in (
         ("read", ptr, (ptr, size, ctypes.c_uint32, size)),
@@ -95,7 +95,7 @@ def _open(path: Path) -> ctypes.CDLL:
         ("many", None, (ctypes.c_char_p, size, size, _Done)),
         ("fast", ctypes.c_uint32, ()),
     ):
-        f = getattr(lib, "blitz_" + name)
+        f = getattr(lib, "romapdf_" + name)
         f.restype, f.argtypes = back, args
     return lib
 
@@ -105,10 +105,10 @@ _lib = _load()
 
 def _take(reply: int) -> Tuple[str, int]:
     """The text and pages of a reply, or its error."""
-    text = ctypes.string_at(_lib.blitz_data(reply), _lib.blitz_len(reply)).decode("utf-8")
-    if not _lib.blitz_ok(reply):
+    text = ctypes.string_at(_lib.romapdf_data(reply), _lib.romapdf_len(reply)).decode("utf-8")
+    if not _lib.romapdf_ok(reply):
         raise PDFError(text)
-    return text, _lib.blitz_pages(reply)
+    return text, _lib.romapdf_pages(reply)
 
 
 def _bytes(source: Source):
@@ -131,11 +131,11 @@ def _read(source: Source, what: int, threads: int) -> Tuple[str, int]:
         raise ValueError("threads must not be negative")
     data = _bytes(source)
     # `data` stays alive during the call, and other Python threads run on.
-    reply = _lib.blitz_read(ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p), len(data), what, threads)
+    reply = _lib.romapdf_read(ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p), len(data), what, threads)
     try:
         return _take(reply)
     finally:
-        _lib.blitz_free(reply)
+        _lib.romapdf_free(reply)
 
 
 def extract(source: Source, *, threads: int = 0) -> Document:
@@ -178,7 +178,7 @@ def extract_many(paths: Iterable[Union[str, "os.PathLike[str]"]], *, threads: in
     if names:
         joined = b"".join(n.encode("utf-8", "surrogateescape") + b"\0" for n in names)
         # In a thread of its own, so that Ctrl+C is not held up by a long batch.
-        t = threading.Thread(target=_lib.blitz_many, args=(joined, len(joined), threads, _Done(done)), daemon=True)
+        t = threading.Thread(target=_lib.romapdf_many, args=(joined, len(joined), threads, _Done(done)), daemon=True)
         t.start()
         t.join()
     return out

@@ -1,7 +1,7 @@
 //! The C interface behind the Python and npm packages.
 //!
-//! A call gives a `Reply`, which is asked with `blitz_*` and given back with
-//! `blitz_free`. Nothing here panics into the caller.
+//! A call gives a `Reply`, which is asked with `romapdf_*` and given back with
+//! `romapdf_free`. Nothing here panics into the caller.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -20,8 +20,8 @@ const TABLES: u32 = 1;
 fn read(data: &[u8], what: u32, threads: usize) -> Reply {
     let fail = |e: String| Reply { data: e, pages: 0, ok: false };
     let work = || match what {
-        TEXT => blitzpdf::extract(data, threads).map(|t| Reply { data: t.text, pages: t.pages, ok: true }),
-        TABLES => blitzpdf::layout::layout(data, threads).map(|l| Reply { data: tables(&l.pages), pages: l.pages.len(), ok: true }),
+        TEXT => romapdf::extract(data, threads).map(|t| Reply { data: t.text, pages: t.pages, ok: true }),
+        TABLES => romapdf::layout::layout(data, threads).map(|l| Reply { data: tables(&l.pages), pages: l.pages.len(), ok: true }),
         _ => Err("unknown request"),
     };
     match catch_unwind(AssertUnwindSafe(work)) {
@@ -44,10 +44,10 @@ fn quote(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn tables(pages: &[blitzpdf::layout::Page]) -> String {
+fn tables(pages: &[romapdf::layout::Page]) -> String {
     let mut o = String::from("[");
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    for (n, t) in blitzpdf::table::all(pages).iter().enumerate().flat_map(|(n, p)| p.iter().map(move |t| (n, t))) {
+    for (n, t) in romapdf::table::all(pages).iter().enumerate().flat_map(|(n, p)| p.iter().map(move |t| (n, t))) {
         if o.len() > 1 {
             o.push(',');
         }
@@ -76,31 +76,31 @@ fn tables(pages: &[blitzpdf::layout::Page]) -> String {
 /// SAFETY: `data` must point to `len` readable bytes (or `len` is 0) that do
 /// not change during the call.
 #[no_mangle]
-pub unsafe extern "C" fn blitz_read(data: *const u8, len: usize, what: u32, threads: usize) -> *mut Reply {
+pub unsafe extern "C" fn romapdf_read(data: *const u8, len: usize, what: u32, threads: usize) -> *mut Reply {
     let data = if len == 0 || data.is_null() { &[] } else { std::slice::from_raw_parts(data, len) };
     Box::into_raw(Box::new(read(data, what, threads)))
 }
 
-/// SAFETY, here and below: `r` came from `blitz_read` or is the one lent to the
-/// callback of `blitz_many`, and was not given back yet.
+/// SAFETY, here and below: `r` came from `romapdf_read` or is the one lent to the
+/// callback of `romapdf_many`, and was not given back yet.
 #[no_mangle]
-pub unsafe extern "C" fn blitz_ok(r: *const Reply) -> u32 {
+pub unsafe extern "C" fn romapdf_ok(r: *const Reply) -> u32 {
     (&*r).ok as u32
 }
 #[no_mangle]
-pub unsafe extern "C" fn blitz_data(r: *const Reply) -> *const u8 {
+pub unsafe extern "C" fn romapdf_data(r: *const Reply) -> *const u8 {
     (&*r).data.as_ptr()
 }
 #[no_mangle]
-pub unsafe extern "C" fn blitz_len(r: *const Reply) -> usize {
+pub unsafe extern "C" fn romapdf_len(r: *const Reply) -> usize {
     (&*r).data.len()
 }
 #[no_mangle]
-pub unsafe extern "C" fn blitz_pages(r: *const Reply) -> usize {
+pub unsafe extern "C" fn romapdf_pages(r: *const Reply) -> usize {
     (&*r).pages
 }
 #[no_mangle]
-pub unsafe extern "C" fn blitz_free(r: *mut Reply) {
+pub unsafe extern "C" fn romapdf_free(r: *mut Reply) {
     if !r.is_null() {
         drop(Box::from_raw(r));
     }
@@ -112,13 +112,13 @@ pub unsafe extern "C" fn blitz_free(r: *mut Reply) {
 /// SAFETY: `paths` must point to `len` readable bytes.
 #[cfg(not(target_family = "wasm"))]
 #[no_mangle]
-pub unsafe extern "C" fn blitz_many(paths: *const u8, len: usize, threads: usize, done: extern "C" fn(usize, *const Reply)) {
+pub unsafe extern "C" fn romapdf_many(paths: *const u8, len: usize, threads: usize, done: extern "C" fn(usize, *const Reply)) {
     let paths = if len == 0 { &[] } else { std::slice::from_raw_parts(paths, len) };
     let paths: Vec<&str> = paths.split(|&b| b == 0).map(|p| std::str::from_utf8(p).unwrap_or("")).collect();
     let paths = &paths[..paths.len() - 1]; // behind the last zero
     let sizes: Vec<u64> = paths.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).collect();
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        blitzpdf::extract_many(
+        romapdf::extract_many(
             &sizes,
             threads,
             |k| std::fs::read(paths[k]),
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn blitz_many(paths: *const u8, len: usize, threads: usize
 
 /// Can this processor run the fast build (x86-64-v3)?
 #[no_mangle]
-pub extern "C" fn blitz_fast() -> u32 {
+pub extern "C" fn romapdf_fast() -> u32 {
     #[cfg(target_arch = "x86_64")]
     {
         (is_x86_feature_detected!("avx2")
@@ -154,15 +154,15 @@ pub extern "C" fn blitz_fast() -> u32 {
 
 /// Memory for the caller to put a file in (WebAssembly).
 #[no_mangle]
-pub extern "C" fn blitz_alloc(len: usize) -> *mut u8 {
+pub extern "C" fn romapdf_alloc(len: usize) -> *mut u8 {
     let mut v: Vec<u8> = Vec::new();
     if v.try_reserve_exact(len.max(1)).is_err() {
         return std::ptr::null_mut();
     }
     std::mem::ManuallyDrop::new(v).as_mut_ptr()
 }
-/// SAFETY: `p` came from `blitz_alloc(len)`.
+/// SAFETY: `p` came from `romapdf_alloc(len)`.
 #[no_mangle]
-pub unsafe extern "C" fn blitz_release(p: *mut u8, len: usize) {
+pub unsafe extern "C" fn romapdf_release(p: *mut u8, len: usize) {
     drop(Vec::from_raw_parts(p, 0, len.max(1)));
 }

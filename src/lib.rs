@@ -1,4 +1,4 @@
-//! blitzpdf: PDF text extraction with no dependencies beyond std.
+//! romapdf: PDF text extraction with no dependencies beyond std.
 #[macro_use]
 #[doc(hidden)]
 pub mod prof;
@@ -67,7 +67,7 @@ fn job(
     data: &[u8],
     mut run: impl for<'d> FnMut(&'d Doc<'d>, &'d [Leaf<'d>]) -> Done,
 ) -> Result<Done, &'static str> {
-    let prof = std::env::var_os("BLITZ_PROF").is_some();
+    let prof = std::env::var_os("ROMAPDF_PROF").is_some();
     // Not asked for unless wanted: WebAssembly has no clock.
     let t0 = prof.then(std::time::Instant::now);
     let since = || t0.map_or(Default::default(), |t| t.elapsed());
@@ -432,13 +432,15 @@ fn run<'d>(doc: &'d Doc<'d>, leaves: &'d [Leaf<'d>], threads: usize, join: bool)
 #[cfg(test)]
 mod tests {
     /// One page with a font `F`, whose codes are read by `cmap`, without an index.
+    /// `Z` has no width, all other glyphs are half an em wide.
     fn page(cmap: &str, content: &str, properties: &str) -> String {
         let pdf = format!(
             "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n\
              3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/Properties<<{properties}>>>>>>endobj\n\
-             5 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R>>endobj\n\
+             5 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R/FirstChar 1/LastChar 126/Widths[{}]>>endobj\n\
              6 0 obj<</Length {}>>stream\n{cmap}\nendstream endobj\n4 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n\
              trailer<</Root 1 0 R>>\n",
+            (1..127).map(|c| if c == b'Z' { "0 " } else { "500 " }).collect::<String>(),
             cmap.len(),
             content.len()
         );
@@ -478,5 +480,63 @@ mod tests {
     fn arabic_decimal_separator() {
         let cmap = "4 beginbfchar <61> <0661> <62> <066B> <63> <0662> <64> <0628> endbfchar";
         assert_eq!(page(cmap, "BT /F 10 Tf 50 700 Td (abc d) Tj ET", "").split_whitespace().last(), Some("\u{661}\u{66b}\u{662}"));
+    }
+
+    /// Points, a blank glyph the pen goes back over, and pieces in any order.
+    #[test]
+    fn marks_and_pieces_of_a_line() {
+        let cmap = "6 beginbfchar <61> <05D0> <62> <05D1> <63> <05D2> <64> <05D3> <65> <05B8> <66> <200C> endbfchar";
+        let at = |x: i32, s: &str| format!("1 0 0 1 {x} 700 Tm {s} Tj ");
+        let font = "BT /F 10 Tf ";
+        // The width of every glyph is 5 (the font has none): the point is drawn over its letter.
+        let word = [at(100, "(c)"), at(105, "(b)"), at(110, "(a)")];
+        let mut orders = vec![word.concat(), [&word[2], &word[0], &word[1]].map(|s| s.as_str()).concat()];
+        orders.push([&word[2], &word[1], &word[0]].map(|s| s.as_str()).concat());
+        for o in orders {
+            assert_eq!(page(cmap, &format!("{font}{o}ET"), ""), "\u{5d0}\u{5d1}\u{5d2}", "{o}");
+        }
+        // Two words, the left one drawn first.
+        let two = page(cmap, &format!("{font}{}{}ET", at(100, "(dc)"), at(120, "(ba)")), "");
+        assert_eq!(two, "\u{5d0}\u{5d1} \u{5d2}\u{5d3}");
+    }
+
+    /// InDesign puts these between the letters of a web address.
+    #[test]
+    fn blank_that_stands_for_no_blank() {
+        let cmap = "4 beginbfchar <20> <0020> <41> <0041> <42> <0042> <43> <0043> endbfchar";
+        let zero = "/Span <</ActualText <FEFF200B>>> BDC ( ) Tj EMC";
+        let got = page(cmap, &format!("BT /F 10 Tf 50 700 Td (A) Tj {zero} (B) Tj {zero} (C) Tj ( A) Tj ET"), "");
+        assert_eq!(got, "ABC A");
+    }
+
+    #[test]
+    fn gaps_between_letters() {
+        let cmap = "5 beginbfchar <5A> <0301> <20> <0020> <41> <0041> <42> <0042> <43> <0043> endbfchar";
+        let show = |c: &str| page(cmap, &format!("BT /F 10 Tf 50 700 Td {c} ET"), "");
+        // A heading with room between its letters, and with more between its words.
+        assert_eq!(show("[(A)-250(B)-250(C)-250(A)-600(B)-250(C)-250(A)] TJ"), "ABCA BCA");
+        assert_eq!(show("[(A)-250(B)-250(C)-250( )-250(A)-250(B)] TJ"), "ABC AB");
+        // Words that happen to be short are still words.
+        assert_eq!(show("[(AB)-250(CA)-250(B)-250(ABC)-250(CA)] TJ"), "AB CA B ABC CA");
+        // A mark drawn a step back does not leave a gap behind it.
+        assert_eq!(show("[(A)220(Z)] TJ 5 0 Td (B) Tj"), "A\u{301}B");
+        assert_eq!(show("[(A)220(Z)-220(B)] TJ"), "A\u{301}B");
+        assert_eq!(show("(A) Tj 2 0 Td (Z) Tj 3 0 Td (B) Tj 7 0 Td (C) Tj"), "A\u{301}B C");
+    }
+
+    /// A page that begins with a glyph without meaning and a gap: what comes out
+    /// must not depend on whether another page was read before it.
+    #[test]
+    fn pages_do_not_see_each_other() {
+        let content = "BT /F 10 Tf 50 700 Td [(\\001)-900(\\001)-900(A)] TJ ET";
+        let mut pdf = String::from("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n");
+        pdf += "2 0 obj<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 600 800]/Resources<</Font<</F 6 0 R>>>>>>endobj\n";
+        pdf += "3 0 obj<</Type/Page/Parent 2 0 R/Contents 5 0 R>>endobj\n4 0 obj<</Type/Page/Parent 2 0 R/Contents 5 0 R>>endobj\n";
+        pdf += &format!("5 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n", content.len());
+        pdf += "6 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 7 0 R>>endobj\n";
+        pdf += "7 0 obj<</Length 36>>stream\n1 beginbfchar <41> <0041> endbfchar  \nendstream endobj\ntrailer<</Root 1 0 R>>\n";
+        let text = super::extract(pdf.as_bytes(), 1).ok().unwrap().text;
+        let (a, b) = text.split_once('\u{c}').unwrap();
+        assert_eq!(a, b);
     }
 }

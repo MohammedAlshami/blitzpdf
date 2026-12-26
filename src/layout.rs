@@ -334,6 +334,8 @@ struct Reader<'d, 'a> {
     doc: &'d Doc<'d>,
     all: &'a Fonts,
     hidden_layers: &'a HashSet<u32>,
+    /// Only what is not on the page counts as hidden.
+    plain: bool,
     fonts: Vec<(Cell, u16, bool)>,
     by_object: HashMap<u32, usize>,
     out: Page,
@@ -353,7 +355,36 @@ struct Reader<'d, 'a> {
     full: bool,
     open_forms: Vec<u32>,
     /// Characters already drawn, by place: finds text printed twice.
-    places: HashMap<(char, i32, i32), u32>,
+    places: HashMap<u64, u32, Quick>,
+}
+
+/// Hashes one number with a multiplication: the standard hash took a quarter of
+/// the time. The seed is random, so a file cannot be made to collide.
+#[derive(Clone)]
+struct Quick(u64);
+impl Default for Quick {
+    fn default() -> Quick {
+        static SEED: OnceLock<u64> = OnceLock::new();
+        Quick(*SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 1)))
+    }
+}
+impl std::hash::BuildHasher for Quick {
+    type Hasher = Quick;
+    fn build_hasher(&self) -> Quick {
+        self.clone()
+    }
+}
+impl std::hash::Hasher for Quick {
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u64(&mut self, v: u64) {
+        let m = (self.0 ^ v) as u128 * 0x9e37_79b9_7f4a_7c15;
+        self.0 = m as u64 ^ (m >> 64) as u64;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// Resources by name, looked up once per content stream.
@@ -391,12 +422,38 @@ impl<'d> Res<'d> {
     }
 }
 
+/// The characters of a page for `rtl::compose`: all that plain text has, also
+/// the text layer of a scan. What is not on the page is marked as hidden, and
+/// a glyph without any meaning has the character 0.
+pub(crate) fn letters<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>) -> Vec<Char> {
+    let (fonts, none) = (Fonts::default(), HashSet::new());
+    let (r, _) = read(doc, p, &fonts, &none, true);
+    doc.release(CHAR * r.paid);
+    r.out.chars
+}
+
 fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Nav<'d>) -> Page {
+    let (mut r, ctm) = read(doc, p, all, &nav.hidden, false);
+    let (width, height) = (r.out.width, r.out.height);
+    // Characters are paid for in lots: a page with few takes no more than they need.
+    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
+    let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
+    if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
+        r.out = Page { width, height, ..Page::default() };
+    }
+    r.out.links = nav.links(p.dict, &ctm);
+    fix_type3(&mut r.out.chars, all);
+    spread(&mut r.out.chars);
+    r.out
+}
+
+fn read<'d, 'a>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &'a Fonts, hidden_layers: &'a HashSet<u32>, plain: bool) -> (Reader<'d, 'a>, M) {
     let (ctm, width, height) = view(doc, p.dict);
     let mut r = Reader {
         doc,
         all,
-        hidden_layers: &nav.hidden,
+        hidden_layers,
+        plain,
         fonts: Vec::new(),
         by_object: HashMap::new(),
         out: Page { width, height, ..Page::default() },
@@ -425,7 +482,7 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         paid: 0,
         full: !doc.hold(0),
         open_forms: Vec::new(),
-        places: HashMap::new(),
+        places: HashMap::with_capacity_and_hasher(3000, Quick::default()),
     };
     let mut content = Vec::new();
     let mut add = |c: &[u8]| {
@@ -443,16 +500,7 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         }
     }
     r.run(&content, Res { list: vec![p.resources], maps: HashMap::new() });
-    // Characters are paid for in lots: a page with few takes no more than they need.
-    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
-    let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
-    if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
-        r.out = Page { width, height, ..Page::default() };
-    }
-    r.out.links = nav.links(p.dict, &ctm);
-    fix_type3(&mut r.out.chars, all);
-    spread(&mut r.out.chars);
-    r.out
+    (r, ctm)
 }
 
 /// Type 3 fonts may be defined at any scale: judge the size by the widths.
@@ -764,12 +812,20 @@ impl<'d> Reader<'d, '_> {
         let chars = &mut self.out.chars;
         let from = from.min(chars.len());
         let old = &chars[from..];
-        let Some(&first) = old.first() else { return };
+        let Some(&first) = old.first() else {
+            // A blank glyph that stands for no blank.
+            self.blank &= !crate::interp::no_width(&text);
+            return;
+        };
         // Whole paragraphs may carry a replacement as well. Their glyphs say
         // the same and where it stands, so only short pieces are replaced.
         let one_line = old.iter().all(|c| (c.y - first.y).abs() < 0.6 * first.size);
         let text: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
-        let shown: Vec<char> = text.iter().copied().filter(|c| !c.is_whitespace()).collect();
+        let mut shown: Vec<char> = text.iter().copied().filter(|c| !c.is_whitespace()).collect();
+        // Characters stand from left to right, whatever their direction.
+        if shown.iter().copied().all(crate::interp::is_right) {
+            shown.reverse();
+        }
         if !one_line || shown.is_empty() || old.len() > 12 || old.iter().map(|c| c.ch).eq(shown.iter().copied()) {
             return;
         }
@@ -938,12 +994,16 @@ impl<'d> Reader<'d, '_> {
                 gap,
                 drawn,
                 fake_bold: st.mode == 2,
-                hidden: unseen || tiny || cropped(&st.clip, x, x2, y, size) || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
+                hidden: !self.plain && (unseen || tiny) || cropped(&st.clip, x, x2, y, size) || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
                 guessed: false,
                 mcid,
             };
-            let first = text.chars().next().unwrap_or('\u{fffd}');
+            // Not a vowel mark, which the letter before may have as well.
+            let mut first = text.chars().next().unwrap_or('\u{fffd}');
+            if text.len() > first.len_utf8() && !first.is_ascii() {
+                first = text.chars().find(|c| c.is_alphabetic()).unwrap_or(first);
+            }
             if self.printed_twice(first, x, y, size) {
                 continue;
             }
@@ -951,7 +1011,7 @@ impl<'d> Reader<'d, '_> {
             let k = text.chars().count().max(1);
             let step = (one.x1 - one.x0) / k as f32;
             let x0 = one.x0;
-            for (j, ch) in text.chars().chain(text.is_empty().then_some('\u{fffd}')).enumerate() {
+            for (j, ch) in text.chars().chain(text.is_empty().then_some(if self.plain { '\0' } else { '\u{fffd}' })).enumerate() {
                 one.ch = ch;
                 one.x0 = x0 + step * j as f32;
                 one.x1 = one.x0 + step;
@@ -972,9 +1032,12 @@ impl<'d> Reader<'d, '_> {
         let cell = |v: f32| (v / 2.0).floor() as i32;
         let here = self.out.chars.len() as u32;
         let (cx, cy) = (cell(x), cell(y));
+        // A character has 21 bits. Places that differ by 2^21 cells are not
+        // told apart here, but below.
+        let key = |gx: i32, gy: i32| (ch as u64) << 43 | (gx as u64 & 0x3f_ffff) << 21 | gy as u64 & 0x1f_ffff;
         for gx in cell(x - near)..=cell(x + near).min(cell(x - near).saturating_add(8)) {
             for gy in cell(y - near)..=cell(y + near).min(cell(y - near).saturating_add(8)) {
-                if let Some(&k) = self.places.get(&(ch, gx, gy)) {
+                if let Some(&k) = self.places.get(&key(gx, gy)) {
                     if let Some(c) = self.out.chars.get_mut(k as usize) {
                         if c.ch == ch && (c.x0 - x).abs() < near && (c.y - y).abs() < near && (c.size - size).abs() < near {
                             c.fake_bold = true;
@@ -984,7 +1047,7 @@ impl<'d> Reader<'d, '_> {
                 }
             }
         }
-        self.places.insert((ch, cx, cy), here);
+        self.places.insert(key(cx, cy), here);
         false
     }
 

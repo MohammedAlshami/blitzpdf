@@ -31,7 +31,7 @@ cargo test --release
 RUSTFLAGS="-C target-cpu=x86-64" cargo test --target-dir target/plain      # the code paths without AVX2
 
 # build the version before your change, to compare with
-git worktree add tmp/main main && (cd tmp/main && cargo build --release) && cp tmp/main/target/release/blitzpdf tmp/ref
+git worktree add tmp/main main && (cd tmp/main && cargo build --release) && cp tmp/main/target/release/romapdf tmp/ref
 
 bash race/get_corpus.sh                        # downloads 9 public PDFs
 bash race/check.sh tmp/ref tmp                 # must show no DIFF, no ABORT, "0 different" and "0 with missing"
@@ -45,12 +45,12 @@ After touching parsing or `unsafe` code, also run these. Each prints how many fi
 
 ```bash
 cargo build --release --bins --example fuzz
-python3 tools/hostile/bombs.py target/release/blitzpdf target/release/layout   # small files that cost much
+python3 tools/hostile/bombs.py target/release/romapdf target/release/layout   # small files that cost much
 python3 tools/hostile/mutate.py target/pack 20000 7                            # 20,000 damaged PDFs from number 7 on
 target/release/examples/fuzz target/pack                                       # read in every way there is
 
 mkdir -p target/h && cargo build                                               # damaged index tables, compared with a reference
-python3 tools/hostile/hostile.py tmp/ref target/release/blitzpdf target/debug/blitzpdf 1000
+python3 tools/hostile/hostile.py tmp/ref target/release/romapdf target/debug/romapdf 1000
 ```
 
 With `rustup toolchain install nightly --profile minimal`, AddressSanitizer finds reads and writes outside a buffer that happen to do
@@ -70,8 +70,8 @@ Two rules keep files from multiplying work:
 ## Measuring
 
 ```bash
-python3 race/ab.py tmp/ref target/release/blitzpdf -n 9            # one thread
-python3 race/ab.py tmp/ref target/release/blitzpdf -n 9 -t 0       # all cores
+python3 race/ab.py tmp/ref target/release/romapdf -n 9            # one thread
+python3 race/ab.py tmp/ref target/release/romapdf -n 9 -t 0       # all cores
 
 pip install pypdfium2 pymupdf rapidfuzz
 python3 race/baseline.py && python3 race/compare.py                # speed and text against PDFium and MuPDF

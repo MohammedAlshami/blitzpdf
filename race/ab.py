@@ -15,7 +15,7 @@ for f in sorted(glob.glob("corpus/*.pdf")):
     if flt not in f: continue
     x=y=9e9
     for _ in range(int(opt["-n"])):
-        with open("/tmp/blitz_bench.lock","w") as l:
+        with open("/tmp/romapdf_bench.lock","w") as l:
             fcntl.flock(l,fcntl.LOCK_EX); x=min(x,t(A,f)); y=min(y,t(B,f))
     same=subprocess.run([A,f],capture_output=True).stdout==subprocess.run([B,f],capture_output=True).stdout
     g+=math.log(x/y); n+=1

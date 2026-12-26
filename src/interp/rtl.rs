@@ -1,58 +1,10 @@
 //! Arabic and Hebrew: PDFs hold text as it is drawn, so either whole strings
-//! read backwards, or letter after letter sits to the left of the one before.
-//! While a page is read only the jumps to the left are noted; if right-to-left
-//! letters turn up at all, the page is put into reading order at its end.
+//! read backwards, or letter after letter sits to the left of the one before,
+//! and vowel marks come whenever it suits the program that made the file. So a
+//! page with such letters is read again with the place of every character, and
+//! its lines are put together from those.
 
-/// The pen went back on the same line. What is drawn from one such place to
-/// the next, or to the end of the line, is a piece.
-pub(super) struct Back {
-    /// Offset in the output, before the newline if there is one.
-    pub pos: usize,
-    /// Where the piece before started, and the last run in it; and where this
-    /// piece ended (device space).
-    pub old: [(f32, f32); 2],
-    pub end: (f32, f32),
-    /// Direction of the line, scaled so that lengths come out in ems.
-    pub unit: (f32, f32),
-}
-
-impl super::Interp<'_, '_> {
-    #[cold]
-    pub(super) fn went_back(&mut self, unit: (f32, f32)) {
-        self.back.push(Back { pos: self.out.len(), old: [self.trail.piece, self.trail.run], end: self.end, unit });
-    }
-    /// More of the piece after a jump has been drawn: note its new end.
-    #[cold]
-    pub(super) fn close(&mut self) {
-        if let Some(b) = self.back.last_mut() {
-            b.end = self.end;
-        }
-    }
-    pub(super) fn reading_order(&mut self) {
-        if !any_right(&self.out[self.page_start..]) {
-            return;
-        }
-        self.note_end();
-        if self.trail.open {
-            self.close();
-        }
-        let page = std::str::from_utf8(&self.out[self.page_start..]);
-        if let Ok(s) = page {
-            let s = reorder(s, self.page_start, &self.back);
-            self.out.truncate(self.page_start);
-            self.out.extend_from_slice(s.as_bytes());
-        }
-    }
-}
-
-/// Where the piece of a line under way and the last run in it started, and
-/// whether a jump to the left led to that piece.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Trail {
-    pub piece: (f32, f32),
-    pub run: (f32, f32),
-    pub open: bool,
-}
+use crate::layout::Char;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -65,7 +17,7 @@ enum Kind {
 fn kind(c: char) -> Kind {
     match c as u32 {
         0x660..=0x669 | 0x6f0..=0x6f9 => Kind::Digit,
-        0x66b | 0x66c => Kind::Other,
+        0x66a..=0x66c | 0x60c | 0x61b | 0x61f => Kind::Other,
         0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc | 0x10800..=0x10fff | 0x1e800..=0x1efff => Kind::Right,
         0x30..=0x39 => Kind::Digit,
         _ if c.is_alphabetic() => Kind::Left,
@@ -73,7 +25,7 @@ fn kind(c: char) -> Kind {
     }
 }
 
-fn is_right(c: char) -> bool {
+pub fn is_right(c: char) -> bool {
     kind(c) == Kind::Right
 }
 
@@ -124,32 +76,61 @@ fn mirror(c: char) -> char {
     }
 }
 
+/// A letter with the marks that stand on it.
+#[derive(Clone, Debug, PartialEq)]
+struct Letter {
+    c: char,
+    marks: String,
+    /// Its line runs from right to left here.
+    turned: bool,
+}
+
+impl Letter {
+    fn new(c: char) -> Letter {
+        Letter { c, marks: String::new(), turned: false }
+    }
+}
+
+/// Is this a sign that belongs to a number it touches ("25%", "$3")? The rules
+/// for drawing text of both directions say so, but not behind Arabic letters:
+/// there it stands on the other side.
+fn unit(c: char, arabic: bool) -> bool {
+    !arabic && matches!(c, '%' | '‰' | '$' | '€' | '£' | '¥' | '#' | '°')
+}
+
 /// End of the left-to-right run that starts at `i`: words with what is between
 /// them, or a number.
-fn run_end(c: &[char], i: usize) -> usize {
-    let word = kind(c[i]) == Kind::Left;
+fn run_end(c: &[Letter], i: usize, arabic: bool) -> usize {
+    let word = kind(c[i].c) == Kind::Left;
+    let ascii = |k: usize| c.get(k).is_some_and(|c| c.c.is_ascii_digit());
     let (mut end, mut k) = (i + 1, i + 1);
     while k < c.len() {
-        match kind(c[k]) {
+        match kind(c[k].c) {
             Kind::Right => break,
             Kind::Left | Kind::Digit => end = k + 1,
             Kind::Other if word => {}
             // Inside a number, one separator at a time.
-            Kind::Other if end == k && matches!(c[k], '.' | ',' | ':' | '/' | '-' | '\u{66b}' | '\u{66c}') => {}
+            Kind::Other if end == k && matches!(c[k].c, '.' | ',' | ':' | '/' | '\u{66b}' | '\u{66c}') => {}
+            Kind::Other if end == k && c[k].c == '-' && !arabic && ascii(k - 1) => {}
             Kind::Other => break,
         }
         k += 1;
+    }
+    if c.get(end).is_some_and(|x| unit(x.c, arabic)) && ascii(end - 1) {
+        end += 1;
     }
     end
 }
 
 /// Turns around text of right-to-left direction, except runs of the other one.
-fn turn_around(c: &mut [char]) {
+fn turn_around(c: &mut [Letter]) {
     let (n, mut i) = (c.len(), 0);
+    let arabic = c.iter().any(|x| is_right(x.c) && (0x600..0xfb1d).contains(&(x.c as u32)) || (x.c as u32) >= 0xfb50 && is_right(x.c));
     let (mut inside, mut outside) = (Vec::new(), Vec::new());
     while i < n {
-        if matches!(kind(c[i]), Kind::Left | Kind::Digit) {
-            let e = run_end(c, i);
+        let number = |k: usize| c.get(k).is_some_and(|c| c.c.is_ascii_digit());
+        if matches!(kind(c[i].c), Kind::Left | Kind::Digit) || unit(c[i].c, arabic) && number(i + 1) {
+            let e = run_end(c, i + unit(c[i].c, arabic) as usize, arabic);
             inside.push(n - e..n - i);
             i = e;
         } else {
@@ -161,95 +142,246 @@ fn turn_around(c: &mut [char]) {
     for r in inside {
         c[r].reverse();
     }
-    // Brackets are stored by their look or by their sense: take what matches.
+    outside.iter().for_each(|&i| c[i].turned = true);
+}
+
+/// Brackets are stored by their look or by their sense. How many find no
+/// partner if they are left as they are, less how many if they are mirrored?
+fn misfits(c: &[Letter]) -> isize {
     let unmatched = |open: fn(char) -> bool, close: fn(char) -> bool| {
         let (mut depth, mut bad) = (0, 0);
-        for &x in c.iter() {
-            if open(x) {
+        for x in c.iter().filter(|x| x.turned) {
+            if open(x.c) {
                 depth += 1;
-            } else if close(x) {
+            } else if close(x.c) {
                 if depth > 0 { depth -= 1 } else { bad += 1 }
             }
         }
         bad + depth
     };
-    let (open, close): (fn(char) -> bool, fn(char) -> bool) =
-        (|c| matches!(c, '(' | '[' | '{' | '«'), |c| matches!(c, ')' | ']' | '}' | '»'));
-    if unmatched(open, close) > unmatched(close, open) {
-        outside.iter().for_each(|&i| c[i] = mirror(c[i]));
-    }
+    let open = |c| matches!(c, '(' | '[' | '{' | '«');
+    let close = |c| matches!(c, ')' | ']' | '}' | '»');
+    unmatched(open, close) - unmatched(close, open)
 }
 
-/// Puts one piece, drawn from left to right, into reading order.
-fn piece(s: &str, out: &mut String) {
-    if !s.chars().any(is_right) {
-        return out.push_str(s);
+/// Puts a line, given from left to right, into reading order.
+fn reading_order(c: &mut [Letter], page_right: bool) {
+    let count = |k: Kind| c.iter().filter(|c| kind(c.c) == k).count();
+    let (right, left) = (count(Kind::Right), count(Kind::Left));
+    if right == 0 {
+        return;
     }
-    let mut c: Vec<char> = s.chars().collect();
-    let count = |k: Kind| c.iter().filter(|&&c| kind(c) == k).count();
-    if count(Kind::Right) >= count(Kind::Left) {
-        turn_around(&mut c);
-    } else {
-        // Quotations in other text.
-        let mut i = 0;
-        while i < c.len() {
-            let mut end = i;
-            if is_right(c[i]) {
-                for k in i..c.len() {
-                    match kind(c[k]) {
-                        Kind::Right => end = k + 1,
-                        Kind::Left => break,
-                        _ => {}
-                    }
+    if right >= left || page_right && right * 4 >= left {
+        return turn_around(c);
+    }
+    // Quotations in other text.
+    let mut i = 0;
+    while i < c.len() {
+        let mut end = i;
+        if is_right(c[i].c) {
+            for k in i..c.len() {
+                match kind(c[k].c) {
+                    Kind::Right => end = k + 1,
+                    Kind::Left => break,
+                    _ => {}
                 }
-                turn_around(&mut c[i..end]);
             }
-            i = end.max(i + 1);
+            turn_around(&mut c[i..end]);
         }
+        i = end.max(i + 1);
     }
-    out.extend(c);
 }
 
-/// Text of a page, and its jumps, to text in reading order.
-pub(super) fn reorder(s: &str, base: usize, back: &[Back]) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
+/// Vowel marks and points, which stand on a letter and take no room.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x300..=0x36f | 0x591..=0x5bd | 0x5bf | 0x5c1 | 0x5c2 | 0x5c4 | 0x5c5 | 0x5c7
+        | 0x610..=0x61a | 0x64b..=0x65f | 0x670 | 0x6d6..=0x6dc | 0x6df..=0x6e4 | 0x6e7 | 0x6e8 | 0x6ea..=0x6ed
+        | 0x8d3..=0x8e1 | 0x8e3..=0x8ff | 0xfb1e)
+}
+
+/// Fonts with a wrong table call letters marks, but those take room. Of a glyph
+/// with several characters each has a share of its width.
+fn is_mark_on(all: &[&Char], k: usize) -> bool {
+    let c = all[k];
+    let part = |j: usize| all.get(j).is_some_and(|o| o.code == c.code && o.font == c.font && o.y == c.y && !is_mark(o.ch));
+    is_mark(c.ch) && (c.x1 - c.x0 < 0.12 * c.size || part(k + 1) && all[k + 1].x0 == c.x1 || k > 0 && part(k - 1) && all[k - 1].x1 == c.x0)
+}
+
+/// The text of a page with right-to-left letters, in reading order. None if it
+/// has no such letters, or is better read in the usual way.
+pub(super) fn page<'d>(doc: &'d crate::doc::Doc<'d>, p: &crate::doc::Page<'d>) -> Option<String> {
+    let all = crate::layout::letters(doc, p);
+    all.iter().any(|c| is_right(c.ch)).then(|| compose(&all)).flatten()
+}
+
+/// The text of a page from its characters, in the order they were drawn. None
+/// if much of it is not horizontal: that is beyond this.
+pub(super) fn compose(all: &[Char]) -> Option<String> {
+    let all: Vec<&Char> = all.iter().filter(|c| !c.hidden).collect();
+    let level = |c: &Char| c.angle.abs() < 10;
+    if all.iter().filter(|c| !level(c)).count() * 5 > all.len() {
+        return None;
+    }
+    let count = |k: Kind| all.iter().filter(|c| kind(c.ch) == k).count();
+    let page_right = count(Kind::Right) >= count(Kind::Left);
+    let touch = |a: &Char, b: &Char| (a.x0 - b.x1).abs().min((a.x1 - b.x0).abs()) < 0.1 * a.size;
+    let (mut page, mut misfit): (Vec<Letter>, _) = (Vec::with_capacity(all.len() * 5 / 4), 0);
     let mut from = 0;
-    let lines = |s: &str, out: &mut String| {
-        for l in s.split_inclusive('\n') {
-            let (l, nl) = l.strip_suffix('\n').map_or((l, ""), |l| (l, "\n"));
-            piece(l, out);
-            out.push_str(nl);
+    while from < all.len() {
+        // A line: what is drawn one after the other at about one height.
+        let (mut y, mut size) = (all[from].y, all[from].size);
+        let mut to = from + 1;
+        while to < all.len() {
+            let c = all[to];
+            let apart = match level(all[from]) {
+                // A word of Nastaliq script goes down step by step.
+                true if (c.y - y).abs() < 1.1 * size && (c.y - all[to - 1].y).abs() < 0.5 * size && is_right(c.ch) && touch(c, all[to - 1]) => false,
+                true => (c.y - y).abs() > 0.5 * size.max(c.size) && !(is_mark(c.ch) && (c.y - y).abs() < size),
+                false => c.gap == crate::layout::Gap::Jump,
+            };
+            if apart || level(c) != level(all[from]) {
+                break;
+            }
+            // The larger letters say where the line is.
+            if c.size > size * 1.05 {
+                (y, size) = (c.y, c.size);
+            }
+            to += 1;
         }
-    };
-    for b in back {
-        let p = b.pos.wrapping_sub(base);
-        if p < from || !s.is_char_boundary(p) {
-            continue;
+        let mut row = line(&all[from..to], page_right);
+        misfit += misfits(&row);
+        if from > 0 {
+            page.push(Letter::new('\n'));
         }
-        let (before, after) = (&s[from..p], &s[p..]);
-        lines(before, &mut out);
-        from = p;
-        // Do letters go on to the left here?
-        let near = |c: Option<char>| c.is_some_and(is_right);
-        let word = |c: &char| kind(*c) != Kind::Other;
-        let next = after.strip_prefix('\n').unwrap_or(after).chars().take(64).take_while(|&c| c != '\n').find(word);
-        let last = before.chars().rev().take(64).take_while(|&c| c != '\n').find(word);
-        if !near(next) && !near(last) {
-            continue;
+        page.append(&mut row);
+        from = to;
+    }
+    let mut out = String::with_capacity(page.len() * 2);
+    // What the font has no name for only takes its place.
+    for l in page.iter().filter(|l| l.c != '\0') {
+        // One program made the page: all its brackets are of one kind.
+        out.push(if l.turned && misfit > 0 { mirror(l.c) } else { l.c });
+        out.push_str(&l.marks);
+    }
+    Some(out)
+}
+
+/// One line in reading order, given in the order it was drawn.
+fn line(all: &[&Char], page_right: bool) -> Vec<Letter> {
+    let mut row: Vec<Letter> = Vec::with_capacity(all.len() * 5 / 4);
+    if all[0].angle.abs() >= 10 {
+        for c in all {
+            if c.gap == crate::layout::Gap::Space {
+                row.push(Letter::new(' '));
+            }
+            row.push(Letter::new(c.ch));
         }
-        // In a line that goes to the right it is the last run that this piece
-        // is to the left of.
-        let gap = b.old.map(|o| (o.0 - b.end.0) * b.unit.0 + (o.1 - b.end.1) * b.unit.1);
-        if let Some(gap) = gap.into_iter().find(|g| (-0.5..3.0).contains(g)) {
-            from += after.starts_with('\n') as usize;
-            let blank = out.ends_with([' ', '\n']) || s[from..].starts_with(' ');
-            if gap > 0.16 && !blank {
-                out.push(' ');
+        return row;
+    }
+    let mark: Vec<bool> = (0..all.len()).map(|k| is_mark_on(all, k)).collect();
+    // From left to right; where each was in the order of drawing.
+    let mut base: Vec<usize> = (0..all.len()).filter(|&k| !mark[k]).collect();
+    if base.is_empty() {
+        return all.iter().map(|c| Letter::new(c.ch)).collect();
+    }
+    let mid = |k: usize| (all[k].x0 + all[k].x1) / 2.0;
+    // Letters may overlap (Nastaliq script runs downhill), so what was drawn in
+    // one go stays in that order, forwards or backwards; only such runs are sorted.
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut way = 0; // 1: to the right, -1: to the left
+    for k in std::mem::take(&mut base) {
+        let c = all[k];
+        if let Some(run) = runs.last_mut() {
+            let p = all[run[run.len() - 1]];
+            let near = 0.12 * p.size.max(c.size); // less than a full stop
+            let (on, back) = ((c.x0 - p.x1).abs() < near, (c.x1 - p.x0).abs() < near);
+            let next = match (on, back) {
+                (true, true) if way != 0 => way,
+                (true, true) => if mid(k) >= (p.x0 + p.x1) / 2.0 { 1 } else { -1 },
+                (true, false) => 1,
+                (false, true) => -1,
+                _ => 0,
+            };
+            if next != 0 && (way == 0 || way == next) {
+                run.push(k);
+                way = next;
+                continue;
+            }
+            if way < 0 {
+                run.reverse();
             }
         }
+        way = 0;
+        runs.push(vec![k]);
     }
-    lines(&s[from..], &mut out);
-    out
+    if way < 0 {
+        runs.last_mut().unwrap().reverse();
+    }
+    let place = |r: &Vec<usize>| r.iter().map(|&k| mid(k)).sum::<f32>() / r.len() as f32;
+    runs.sort_by(|a, b| place(a).total_cmp(&place(b)));
+    base.extend(runs.into_iter().flatten());
+    let mut text: Vec<Letter> = base.iter().map(|&k| Letter::new(all[k].ch)).collect();
+    // Marks go to the letter they stand on.
+    for (k, m) in all.iter().enumerate().filter(|&(k, _)| mark[k]) {
+        let x = mid(k);
+        let next = (k + 1..all.len()).take(16).find(|&j| !mark[j]);
+        // Part of a glyph with several characters, which stands left of its letter.
+        let joined = m.x1 > m.x0 && next.is_some_and(|j| all[j].x0 == all[j - 1].x1 && all[j].font == m.font && all[j].code == m.code);
+        let n = base.partition_point(|&b| mid(b) < x);
+        let far = |i: usize| {
+            let (b, o) = (all[base[i]], base[i]);
+            let off = (b.x0 - x).max(x - b.x1).max(0.0);
+            // Of two that it touches, the one drawn next to it.
+            off + 0.02 * m.size * (o.abs_diff(k).min(9) as f32) + if b.ch.is_alphabetic() { 0.0 } else { m.size }
+        };
+        let near = n.saturating_sub(3)..(n + 3).min(base.len());
+        // Programs that draw from left to right give the marks of Arabic before
+        // their letter, those that go from letter to letter behind it.
+        let last = (0..k).rev().take(16).find(|&j| !mark[j]);
+        let forward = matches!((last, next), (Some(a), Some(b)) if mid(b) > mid(a)) && (m.ch as u32) >= 0x590;
+        let drawn = if forward || last.is_none() { next } else { last };
+        let touches = |&j: &usize| x > all[j].x0 - 0.3 * m.size && x < all[j].x1 + 0.3 * m.size && all[j].ch.is_alphabetic();
+        let own = if joined { next } else { drawn.filter(touches) };
+        let at = match own.and_then(|j| near.clone().find(|&i| base[i] == j)) {
+            Some(i) => i,
+            None => near.min_by(|&a, &b| far(a).total_cmp(&far(b))).unwrap_or(0),
+        };
+        // Drawn before their letter, they come in the opposite order.
+        if k < base[at] {
+            text[at].marks.insert(0, m.ch);
+        } else {
+            text[at].marks.push(m.ch);
+        }
+    }
+    // Gaps between words; more is needed where all letters stand apart.
+    let size = all.iter().fold(0f32, |m, c| m.max(c.size));
+    let gaps: Vec<f32> = base.windows(2).map(|w| all[w[1]].x0 - all[w[0]].x1).collect();
+    let mut usual = 0.0;
+    if gaps.len() >= 4 {
+        let mut g = gaps.clone();
+        let k = g.len() / 3;
+        let v = *g.select_nth_unstable_by(k, f32::total_cmp).1;
+        if v > 0.07 * size && v < 0.6 * size {
+            usual = v;
+        }
+    }
+    let mut end = f32::MIN;
+    for (i, l) in text.into_iter().enumerate() {
+        let c = all[base[i]];
+        if i > 0 {
+            let (p, q) = (base[i - 1], base[i]);
+            let gap = c.x0 - end;
+            let blank = q == p + 1 && c.drawn || p == q + 1 && all[p].drawn;
+            if gap > usual + if blank { 0.05 } else { 0.146 } * all[p].size.min(c.size) {
+                row.push(Letter::new(' '));
+            }
+        }
+        end = end.max(c.x1);
+        row.push(l);
+    }
+    reading_order(&mut row, page_right);
+    row
 }
 
 #[cfg(test)]
@@ -281,11 +413,16 @@ mod tests {
             ("(םולש) ןכ", "כן (שלום)"),
             (".(two) םולש", "שלום (two)."),
             ("3.5 םולש 24", "24 שלום 3.5"),
+            ("25% םולש", "שלום 25%"),
+            ("%25 ةبسن", "نسبة 25%"),
+            ("2021-2020 ماع", "عام 2020-2021"),
+            ("a-b.org عقوملا ةرايز", "زيارة الموقع a-b.org"),
             ("no letters 12", "no letters 12"),
         ] {
-            let mut s = String::new();
-            piece(drawn, &mut s);
-            assert_eq!(s, want, "{drawn}");
+            let mut c: Vec<Letter> = drawn.chars().map(Letter::new).collect();
+            reading_order(&mut c, false);
+            let turn = misfits(&c) > 0;
+            assert_eq!(c.iter().map(|l| if l.turned && turn { mirror(l.c) } else { l.c }).collect::<String>(), want, "{drawn}");
         }
         assert_eq!(glyph_text("لا").as_deref(), Some("ال"));
         assert!(glyph_text("fi").is_none() && glyph_text("ل").is_none());

@@ -154,7 +154,7 @@ pub(crate) fn repair(doc: &Doc, pages: &mut [Page], fonts: &[FontInfo]) {
             let seen = net().classes[k];
             // Sure of a dash, if not of which: that counts together.
             let kin: f32 = net().classes.iter().zip(&g).filter(|(c, _)| **c == seen || alike(**c, seen)).map(|x| x.1).sum();
-            if std::env::var_os("BLITZ_SHAPES").is_some() {
+            if std::env::var_os("ROMAPDF_SHAPES").is_some() {
                 eprintln!("{} {code:x} claims {claims:?} looks {seen:?} {sure:.3} kin {kin:.3} said {:?}", fonts[*f as usize].name, net().classes.iter().position(|&c| c == claims).map(|k| g[k]));
             }
             let new = if unknown(claims) {

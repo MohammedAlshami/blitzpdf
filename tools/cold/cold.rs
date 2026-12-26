@@ -13,7 +13,7 @@ fn main() {
     println!("{:22}{:>9}{:>9}{:>9}{:>9}  speedup(median)", "cold process, ms", "A min", "A med", "B min", "B med");
     let (mut g, nf) = (0f64, files.len() as f64);
     for f in files {
-        let lock = std::fs::File::create("/tmp/blitz_bench.lock").unwrap();
+        let lock = std::fs::File::create("/tmp/romapdf_bench.lock").unwrap();
         unsafe { flock(std::os::fd::AsRawFd::as_raw_fd(&lock), 2) };
         let mut r = [vec![], vec![]];
         for _ in 0..n {

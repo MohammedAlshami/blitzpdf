@@ -26,7 +26,7 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#v}
           grep -qx "version = \"$v\"" Cargo.toml && grep -qx "$v" bindings/python/VERSION
-          test -f "files/blitzpdf-$v.tgz" && test "$(ls files/blitzpdf-"$v"-*.whl | wc -l)" = 5
+          test -f "files/romapdf-$v.tgz" && test "$(ls files/romapdf-"$v"-*.whl | wc -l)" = 5
           cd files && sha256sum * > SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}

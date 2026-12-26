@@ -1,4 +1,4 @@
-"""fuzz.py BLITZ BLITZ_DEBUG N : hostile CMaps, crafted and mutated. Fails on a crash, a hang (over 2 s for the
+"""fuzz.py BINARY ROMAPDF_DEBUG N : hostile CMaps, crafted and mutated. Fails on a crash, a hang (over 2 s for the
 release build), more than 1 GB of address space, or if the two builds differ."""
 import sys,random,subprocess,time,zlib
 sys.path.insert(0,"tools/cjk"); A,D,N=sys.argv[1],sys.argv[2],int(sys.argv[3])

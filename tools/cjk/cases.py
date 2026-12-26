@@ -1,4 +1,4 @@
-"""cases.py BLITZ : what families.py leaves out - embedded CMaps, ToUnicode with 1-byte codes, CIDToGIDMap with
+"""cases.py BINARY : what families.py leaves out - embedded CMaps, ToUnicode with 1-byte codes, CIDToGIDMap with
 the font's own cmap, vertical metrics, lines and spaces, strings in every spelling."""
 import sys,io,zlib
 sys.path.insert(0,"tools/cjk"); from families import pdf,outs,lit,B

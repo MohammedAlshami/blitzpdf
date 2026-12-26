@@ -1,6 +1,6 @@
 //! Made-up DEFLATE streams, right and wrong ones, against a slow decoder that
 //! is plainly correct. Run with `--cfg guard` this shows that the assembly
-//! stays inside its buffers. BLITZ_FUZZ=SECONDS makes it longer, BLITZ_SEED
+//! stays inside its buffers. ROMAPDF_FUZZ=SECONDS makes it longer, ROMAPDF_SEED
 //! says where to start.
 use super::*;
 
@@ -306,7 +306,7 @@ fn check(z: &mut Inflater, r: &mut Rng, src: Vec<u8>, good: Option<bool>) {
 #[test]
 fn hostile_streams() {
     let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
-    let (seconds, first) = (var("BLITZ_FUZZ"), var("BLITZ_SEED").unwrap_or(0));
+    let (seconds, first) = (var("ROMAPDF_FUZZ"), var("ROMAPDF_SEED").unwrap_or(0));
     let (start, mut z, mut runs) = (std::time::Instant::now(), Inflater::new(), 0u64);
     let few = if cfg!(miri) { 8 } else { 400 };
     for seed in first.. {
@@ -332,7 +332,7 @@ fn hostile_streams() {
                 runs += 1;
             }
         }));
-        assert!(done.is_ok(), "BLITZ_SEED={seed}");
+        assert!(done.is_ok(), "ROMAPDF_SEED={seed}");
     }
     println!("{runs} streams, each in three ways");
 }

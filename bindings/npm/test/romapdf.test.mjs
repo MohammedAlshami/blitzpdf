@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
-import * as esm from "blitzpdf";
+import * as esm from "romapdf";
 
-const cjs = createRequire(import.meta.url)("blitzpdf");
+const cjs = createRequire(import.meta.url)("romapdf");
 
 /** A PDF with one line of text on each page. */
 function pdf(...pages) {

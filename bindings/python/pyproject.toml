@@ -3,13 +3,13 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "blitzpdf"
-description = "Very fast PDF text extraction"
+name = "romapdf"
+description = "Very fast PDF text extraction: PDF to text for search, RAG and LLMs"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 dynamic = ["version"]
-keywords = ["pdf", "text", "extract", "parser"]
+keywords = ["pdf", "pdf-to-text", "text-extraction", "pdf-parser", "rag", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
@@ -19,11 +19,11 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://mohammedalshami.github.io/blitzpdf/"
-Source = "https://github.com/MohammedAlshami/blitzpdf"
+Homepage = "https://astranthic.github.io/romapdf/"
+Source = "https://github.com/astranthic/romapdf"
 
 [tool.setuptools]
-packages = ["blitzpdf"]
+packages = ["romapdf"]
 
 [tool.setuptools.dynamic]
 version = { file = "VERSION" }

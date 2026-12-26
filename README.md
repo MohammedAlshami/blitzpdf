@@ -1,9 +1,9 @@
-<h1 align="center">blitzpdf</h1>
+<h1 align="center">romapdf</h1>
 
-<p align="center"><b>A very fast PDF text extractor, written from scratch in Rust with zero dependencies.</b></p>
+<p align="center"><b>Very fast PDF text extraction for Python, Node.js and Rust. Written from scratch, zero dependencies.</b></p>
 
 <p align="center">
-  <a href="https://github.com/MohammedAlshami/blitzpdf/actions/workflows/ci.yml"><img src="https://github.com/MohammedAlshami/blitzpdf/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/astranthic/romapdf/actions/workflows/ci.yml"><img src="https://github.com/astranthic/romapdf/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-black" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/dependencies-0-black" alt="Zero dependencies">
 </p>
@@ -29,14 +29,14 @@ decompressor, decryption, font decoder and page reader are all in this repositor
 ### Python
 
 ```bash
-pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.2.0
+pip install romapdf --find-links https://github.com/astranthic/romapdf/releases/expanded_assets/v0.3.0
 ```
 
 ```python
-import blitzpdf
-doc = blitzpdf.extract("paper.pdf")          # a path, bytes, or an open file
+import romapdf
+doc = romapdf.extract("paper.pdf")          # a path, bytes, or an open file
 print(doc.page_count, doc.text)
-results = blitzpdf.extract_many(["a.pdf", "b.pdf"])   # many files, all cores
+results = romapdf.extract_many(["a.pdf", "b.pdf"])   # many files, all cores
 ```
 
 Ready for Linux (x86-64 and ARM), macOS and Windows, Python 3.9 or newer. More in [bindings/python](bindings/python/README.md).
@@ -44,11 +44,11 @@ Ready for Linux (x86-64 and ARM), macOS and Windows, Python 3.9 or newer. More i
 ### Node.js, Next.js and the browser
 
 ```bash
-npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.2.0/blitzpdf-0.2.0.tgz
+npm install https://github.com/astranthic/romapdf/releases/download/v0.3.0/romapdf-0.3.0.tgz
 ```
 
 ```js
-import { extract } from "blitzpdf";
+import { extract } from "romapdf";
 const { text, pages } = await extract(await readFile("paper.pdf"));   // or a File from a form
 ```
 
@@ -60,16 +60,16 @@ in [bindings/npm](bindings/npm/README.md).
 You need [Rust](https://rustup.rs) and an x86-64 CPU with AVX2 (most since 2013). For other processors see below.
 
 ```bash
-git clone https://github.com/MohammedAlshami/blitzpdf
-cd blitzpdf
+git clone https://github.com/astranthic/romapdf
+cd romapdf
 cargo build --release
 
-target/release/blitzpdf file.pdf > file.txt     # pages are separated by form feeds
-target/release/blitzpdf file.pdf -t 1           # use one thread
-target/release/blitzpdf file.pdf --bench 20     # best and median time in ms
-target/release/blitzpdf file.pdf --tables       # tables, tab-separated, with their captions
-target/release/blitzpdf file.pdf --images out/  # pictures as JPEG, JPEG 2000, PNG or TIFF files
-target/release/blitzpdf --batch out/ *.pdf       # many files at once, one .txt each
+target/release/romapdf file.pdf > file.txt     # pages are separated by form feeds
+target/release/romapdf file.pdf -t 1           # use one thread
+target/release/romapdf file.pdf --bench 20     # best and median time in ms
+target/release/romapdf file.pdf --tables       # tables, tab-separated, with their captions
+target/release/romapdf file.pdf --images out/  # pictures as JPEG, JPEG 2000, PNG or TIFF files
+target/release/romapdf --batch out/ *.pdf       # many files at once, one .txt each
 ```
 
 On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`; on ARM, with `RUSTFLAGS= cargo build
@@ -79,19 +79,19 @@ On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build
 
 ```toml
 [dependencies]
-blitzpdf = { git = "https://github.com/MohammedAlshami/blitzpdf" }
+romapdf = { git = "https://github.com/astranthic/romapdf" }
 ```
 
 ```rust
 let pdf = std::fs::read("file.pdf")?;
-let doc = blitzpdf::extract(&pdf, 0)?;      // 0 = pick the number of threads
+let doc = romapdf::extract(&pdf, 0)?;      // 0 = pick the number of threads
 for page in doc.text.split('\x0c') {
     println!("{page}");
 }
 ```
 
-For more than the text, `blitzpdf::layout::layout` gives every character with its place, size, font and colour, and the lines,
-boxes, pictures, links, bookmarks and structure tags of each page. `blitzpdf::table::all` turns that into tables with rows and cells.
+For more than the text, `romapdf::layout::layout` gives every character with its place, size, font and colour, and the lines,
+boxes, pictures, links, bookmarks and structure tags of each page. `romapdf::table::all` turns that into tables with rows and cells.
 
 Your own project must switch on the fast code, or it runs 2 to 3 times slower: put this into its `.cargo/config.toml`.
 
@@ -114,7 +114,7 @@ Drop in one PDF or a whole folder, read the text, and compare speed and text wit
 
 AMD Ryzen 7 4800H (8 cores), Linux, against PDFium 5.15.2. Times in ms, lower is better.
 
-| PDF | Pages | PDFium | blitzpdf, 1 core | | blitzpdf, all cores | |
+| PDF | Pages | PDFium | romapdf, 1 core | | romapdf, all cores | |
 |---|--:|--:|--:|--:|--:|--:|
 | LaTeX source book | 1,617 | 2,120 | **51.4** | 41× | **8.2** | 259× |
 | PDF specification (encrypted) | 756 | 1,089 | **42.6** | 26× | **5.6** | 196× |
@@ -150,7 +150,7 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 |---|---|
 | Scanned PDFs | No text comes out. That needs OCR, which is not planned |
 | Files that need a password | Not supported: they give a clear error |
-| Arabic and Hebrew | Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms |
+| Arabic and Hebrew | Put in reading order. Right in most files we know the text of, but vowel marks and Nastaliq script (Urdu) still have errors. Arabic stored as ready-shaped letters keeps those letter forms |
 | Tables | Only those with a caption ("Table 3 ..."), in English |
 | Headings, Markdown | Not produced |
 | ARM, macOS, Windows | Tested on every change, but not as fast on ARM, which has no hand-written vector code yet |

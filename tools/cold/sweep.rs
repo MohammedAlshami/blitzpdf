@@ -5,7 +5,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n: usize = a[0].parse().unwrap();
     let mut r = vec![vec![]; a.len() - 1];
-    let lock = std::fs::File::create("/tmp/blitz_bench.lock").unwrap();
+    let lock = std::fs::File::create("/tmp/romapdf_bench.lock").unwrap();
     unsafe { flock(std::os::fd::AsRawFd::as_raw_fd(&lock), 2) };
     for _ in 0..n {
         for (k, c) in a[1..].iter().enumerate() {

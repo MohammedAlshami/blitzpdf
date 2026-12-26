@@ -1,4 +1,4 @@
-"""collections.py BLITZ MAPPING_RESOURCES_PDF_DIR : every CID of every collection, Identity-H and no ToUnicode, against Adobe's
+"""collections.py BINARY MAPPING_RESOURCES_PDF_DIR : every CID of every collection, Identity-H and no ToUnicode, against Adobe's
 file; and how often PDFium and MuPDF agree with it."""
 import sys,re,subprocess,glob
 sys.path.insert(0,"tools/cjk"); from families import pdf,B

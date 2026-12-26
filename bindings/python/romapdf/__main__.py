@@ -1,4 +1,4 @@
-"""python -m blitzpdf FILE.pdf : prints the text."""
+"""python -m romapdf FILE.pdf : prints the text."""
 import sys
 
 from . import PDFError, extract
@@ -6,7 +6,7 @@ from . import PDFError, extract
 
 def main() -> int:
     if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
-        print("usage: python -m blitzpdf FILE.pdf", file=sys.stderr)
+        print("usage: python -m romapdf FILE.pdf", file=sys.stderr)
         return 2
     try:
         text = extract(sys.argv[1]).text

@@ -1,6 +1,24 @@
 # Changelog
 
-What changes for people who use blitzpdf. The newest is on top; [semver](https://semver.org) applies.
+What changes for people who use romapdf. The newest is on top; [semver](https://semver.org) applies.
+
+## 0.3.0 - 2026-12-27
+
+### New name
+- The project is now called romapdf. It was blitzpdf until 0.2.0, a name that several other programs have. Old: `import blitzpdf`,
+  `require("blitzpdf")`, `blitzpdf::extract`. New: the same with `romapdf`. Nothing else about them has changed.
+
+### Better text
+- Arabic, Hebrew, Persian and Urdu: lines are put together from the place of every letter. Vowel marks stay on their letters, words are
+  no longer split at a zero width non-joiner, and brackets, numbers, percent signs and e-mail addresses inside such lines are in the right
+  order. Reading such a page takes about four times as long as before.
+- Web addresses in files made with InDesign no longer come out letter by letter ("h t t p s").
+- Headings set with room between all letters come out as words ("ANNUAL REPORT", not "A N N U A L  R E P O R T").
+- No false blanks inside Hindi, Bengali and Tamil words, or after an index printed under another.
+
+### Fixed
+- Text could depend on the number of threads: a blank too many at the start of a page whose first glyphs have no meaning.
+- The Python package for Macs with an Apple processor was marked as one for all Macs.
 
 ## 0.2.0 - 2026-12-26
 

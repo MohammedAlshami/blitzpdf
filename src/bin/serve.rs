@@ -44,11 +44,11 @@ impl Drop for Share {
 /// PDFium is not thread-safe; this many processes served it best here.
 const PDFIUM: u32 = 8;
 
-type Got = (f64, Result<blitzpdf::Text, &'static str>);
+type Got = (f64, Result<romapdf::Text, &'static str>);
 
 fn extract(pdf: &[u8], threads: usize) -> Got {
     let t = Instant::now();
-    let r = std::panic::catch_unwind(|| blitzpdf::extract(pdf, threads));
+    let r = std::panic::catch_unwind(|| romapdf::extract(pdf, threads));
     (t.elapsed().as_secs_f64() * 1e3, r.unwrap_or(Err("the engine failed on this file: a bug")))
 }
 
