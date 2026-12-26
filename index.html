@@ -26,6 +26,14 @@ video { display: block; width: 100%; aspect-ratio: 16 / 9; margin-top: 88px; bac
 .row span:last-child { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .row i { display: block; height: 30px; min-width: 2px; margin-top: 6px; background: #b8b8b8; }
 .row.ours i { background: #ff4d00; }
+#drop { display: flex; align-items: center; justify-content: center; min-height: 200px; margin: 36px 0 28px; padding: 24px; background: #ff4d00; color: #111111; font-size: clamp(22px, 4vw, 34px); font-weight: 800; text-align: center; cursor: pointer; position: relative; overflow-wrap: anywhere; }
+#drop.over { background: #111111; color: #ffffff; }
+#drop:focus-within { outline: 3px solid #111111; outline-offset: 4px; }
+#drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+#sum { font-size: clamp(21px, 3vw, 28px); font-weight: 700; line-height: 1.35; }
+#text { max-height: 460px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f4f4f4; padding: 24px; }
+button { font: inherit; font-weight: 700; background: #111111; color: #ffffff; border: 0; padding: 10px 18px; margin-right: 18px; cursor: pointer; }
+.small { font-size: 15px; color: #6b6b6b; margin-top: 18px; }
 pre { font: 500 15px/1.75 ui-monospace, Menlo, Consolas, monospace; overflow-x: auto; margin: 28px 0; }
 code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
 .warn { font-weight: 800; font-size: 22px; line-height: 1.4; }
@@ -55,6 +63,18 @@ dd { max-width: 560px; }
   </video>
 
   <section>
+    <h2>Try it</h2>
+    <p>Choose a PDF, or drop one here. It is read in your browser and never leaves your computer.</p>
+    <label id="drop" for="file"><span id="say">Choose a PDF</span><input id="file" type="file" accept="application/pdf,.pdf"></label>
+    <div id="result" hidden>
+      <p id="sum" role="status"></p>
+      <pre id="text" tabindex="0"></pre>
+      <p><button id="copy" type="button">Copy the text</button> <a id="save" download>Save as a text file</a></p>
+    </div>
+    <p class="small">This version uses one core and WebAssembly. The program you install is faster.</p>
+  </section>
+
+  <section>
     <h2>Benchmark</h2>
     <p>Time to read 10,000 academic papers, 196,416 pages, on all cores of a laptop. A shorter bar is better.</p>
     <div id="bench"></div>
@@ -73,7 +93,15 @@ dd { max-width: 560px; }
 
   <section>
     <h2>Install</h2>
-    <p>You need <a href="https://rustup.rs">Rust</a> and an x86-64 CPU with AVX2, which most have had since 2013. It is developed and tested on Linux.</p>
+    <p>Python 3.9 or newer, on Linux, macOS or Windows:</p>
+<pre tabindex="0"><code>pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.2.0</code></pre>
+<pre tabindex="0"><code>import blitzpdf
+print(blitzpdf.extract("paper.pdf").text)</code></pre>
+    <p>Node.js, Next.js and the browser:</p>
+<pre tabindex="0"><code>npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.2.0/blitzpdf-0.2.0.tgz</code></pre>
+<pre tabindex="0"><code>import { extract } from "blitzpdf";
+const { text, pages } = await extract(file);</code></pre>
+    <p>The program itself: you need <a href="https://rustup.rs">Rust</a> and an x86-64 CPU with AVX2, which most have had since 2013. It is developed and tested on Linux.</p>
 <pre tabindex="0"><code>git clone https://github.com/MohammedAlshami/blitzpdf
 cd blitzpdf
 cargo build --release</code></pre>
@@ -94,7 +122,7 @@ blitzpdf = { git = "https://github.com/MohammedAlshami/blitzpdf" }</code></pre>
       <dt>Arabic and Hebrew</dt><dd>Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms.</dd>
       <dt>Tables</dt><dd>Only those with a caption ("Table 3 ..."), in English.</dd>
       <dt>Headings, Markdown</dt><dd>Not produced.</dd>
-      <dt>ARM, macOS, Windows</dt><dd>Not tested. Windows does not build.</dd>
+      <dt>ARM processors</dt><dd>It works, but there is no hand-written fast code for them yet.</dd>
     </dl>
   </section>
 
@@ -125,6 +153,49 @@ for (const b of BENCH) {
   row.append(head, bar);
   document.getElementById("bench").append(row);
 }
+</script>
+<script type="module">
+const $ = (id) => document.getElementById(id), LIMIT = 60000, SHOWN = 200000;
+let worker, timer, text = "", url;
+const start = () => {
+  worker = new Worker(new URL("worker.js", import.meta.url), { type: "module" });
+  worker.onmessage = ({ data }) => data.ready || done(data);
+  worker.onerror = () => done({ error: "this browser cannot run it" });
+};
+function done(r) {
+  clearTimeout(timer);
+  $("say").textContent = "Choose another PDF";
+  $("result").hidden = false;
+  const ok = r.text !== undefined;
+  for (const id of ["text", "copy", "save"]) $(id).hidden = !ok;
+  if (!ok) { $("sum").textContent = `It could not be read: ${r.error}.`; return; }
+  text = r.text;
+  const n = (v) => v.toLocaleString("en"), ms = r.ms < 10 ? r.ms.toFixed(1) : n(Math.round(r.ms));
+  $("sum").textContent = text.trim() ? `${n(r.pageCount)} page${r.pageCount === 1 ? "" : "s"} in ${ms} ms, on one core of this device.`
+    : `${n(r.pageCount)} page${r.pageCount === 1 ? "" : "s"}, but no text: it is probably a scan.`;
+  $("text").textContent = text.slice(0, SHOWN) + (text.length > SHOWN ? "\n\n(The rest is in the file you can save.)" : "");
+  URL.revokeObjectURL(url);
+  $("save").href = url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+}
+async function read(file) {
+  if (!file) return;
+  clearTimeout(timer);
+  $("say").textContent = `Reading ${file.name}`;
+  $("save").download = file.name.replace(/\.pdf$/i, "") + ".txt";
+  try {
+    const data = await file.arrayBuffer();
+    timer = setTimeout(() => { worker.terminate(); start(); done({ error: "it took longer than a minute" }); }, LIMIT);
+    worker.postMessage(data, [data]);
+  } catch (e) { done({ error: e.message }); }
+}
+start();
+$("file").addEventListener("change", (e) => { read(e.target.files[0]); e.target.value = ""; });
+$("file").addEventListener("pointerenter", () => worker.postMessage(null), { once: true });
+const drop = $("drop");
+for (const t of ["dragenter", "dragover"]) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); });
+for (const t of ["dragleave", "drop"]) drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); });
+drop.addEventListener("drop", (e) => read(e.dataTransfer.files[0]));
+$("copy").addEventListener("click", async () => { await navigator.clipboard.writeText(text); $("copy").textContent = "Copied"; setTimeout(() => ($("copy").textContent = "Copy the text"), 1500); });
 </script>
 </body>
 </html>
