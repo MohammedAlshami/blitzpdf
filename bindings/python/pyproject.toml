@@ -19,8 +19,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://mohammedalshami.github.io/romapdf/"
-Source = "https://github.com/MohammedAlshami/romapdf"
+Homepage = "https://astranthic.github.io/romapdf/"
+Source = "https://github.com/astranthic/romapdf"
 
 [tool.setuptools]
 packages = ["romapdf"]

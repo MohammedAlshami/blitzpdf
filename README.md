@@ -3,7 +3,7 @@
 <p align="center"><b>Very fast PDF text extraction for Python, Node.js and Rust. Written from scratch, zero dependencies.</b></p>
 
 <p align="center">
-  <a href="https://github.com/MohammedAlshami/romapdf/actions/workflows/ci.yml"><img src="https://github.com/MohammedAlshami/romapdf/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/astranthic/romapdf/actions/workflows/ci.yml"><img src="https://github.com/astranthic/romapdf/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-black" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/dependencies-0-black" alt="Zero dependencies">
 </p>
@@ -29,7 +29,7 @@ decompressor, decryption, font decoder and page reader are all in this repositor
 ### Python
 
 ```bash
-pip install romapdf --find-links https://github.com/MohammedAlshami/romapdf/releases/expanded_assets/v0.3.0
+pip install romapdf --find-links https://github.com/astranthic/romapdf/releases/expanded_assets/v0.3.0
 ```
 
 ```python
@@ -44,7 +44,7 @@ Ready for Linux (x86-64 and ARM), macOS and Windows, Python 3.9 or newer. More i
 ### Node.js, Next.js and the browser
 
 ```bash
-npm install https://github.com/MohammedAlshami/romapdf/releases/download/v0.3.0/romapdf-0.3.0.tgz
+npm install https://github.com/astranthic/romapdf/releases/download/v0.3.0/romapdf-0.3.0.tgz
 ```
 
 ```js
@@ -60,7 +60,7 @@ in [bindings/npm](bindings/npm/README.md).
 You need [Rust](https://rustup.rs) and an x86-64 CPU with AVX2 (most since 2013). For other processors see below.
 
 ```bash
-git clone https://github.com/MohammedAlshami/romapdf
+git clone https://github.com/astranthic/romapdf
 cd romapdf
 cargo build --release
 
@@ -79,7 +79,7 @@ On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build
 
 ```toml
 [dependencies]
-romapdf = { git = "https://github.com/MohammedAlshami/romapdf" }
+romapdf = { git = "https://github.com/astranthic/romapdf" }
 ```
 
 ```rust

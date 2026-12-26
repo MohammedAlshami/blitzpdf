@@ -3,7 +3,7 @@
 Very fast PDF text extraction. Written in Rust, no other packages needed.
 
 ```bash
-pip install romapdf --find-links https://github.com/MohammedAlshami/romapdf/releases/expanded_assets/v0.3.0
+pip install romapdf --find-links https://github.com/astranthic/romapdf/releases/expanded_assets/v0.3.0
 ```
 
 ```python
@@ -30,4 +30,4 @@ Other Python threads keep running while a PDF is read. Scanned pages give no tex
 raise `PDFError`.
 
 Before you use it on files from strangers, read the
-[limits](https://github.com/MohammedAlshami/romapdf#limits). MIT license.
+[limits](https://github.com/astranthic/romapdf#limits). MIT license.

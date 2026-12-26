@@ -3,7 +3,7 @@
 Very fast PDF text extraction. Written in Rust and compiled to WebAssembly: no native build, no other packages, no bundler settings.
 
 ```bash
-npm install https://github.com/MohammedAlshami/romapdf/releases/download/v0.3.0/romapdf-0.3.0.tgz
+npm install https://github.com/astranthic/romapdf/releases/download/v0.3.0/romapdf-0.3.0.tgz
 ```
 
 ```js
@@ -52,8 +52,8 @@ Use the Node.js runtime, which is the default. The Edge runtime does not allow W
 
 - Reading blocks the thread it runs on: a few milliseconds for a paper, more for a book. In a busy server or a smooth page, call it in a
   worker.
-- It uses one core. The [command-line program and the Python package](https://github.com/MohammedAlshami/romapdf) use all of them.
+- It uses one core. The [command-line program and the Python package](https://github.com/astranthic/romapdf) use all of them.
 - Scanned pages give no text (there is no OCR), and files that need a password are rejected.
-- Before you use it on files from strangers, read the [limits](https://github.com/MohammedAlshami/romapdf#limits).
+- Before you use it on files from strangers, read the [limits](https://github.com/astranthic/romapdf#limits).
 
 MIT license.

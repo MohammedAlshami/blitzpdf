@@ -33,7 +33,7 @@ it reachable from a network.
 ## Reporting a problem
 
 Please do not open a public issue for memory corruption, reading outside a buffer, or anything that could run code. Use
-**[Report a vulnerability](https://github.com/MohammedAlshami/romapdf/security/advisories/new)** instead, and include the file or a
+**[Report a vulnerability](https://github.com/astranthic/romapdf/security/advisories/new)** instead, and include the file or a
 script that makes it.
 
 A file that makes romapdf crash, hang or use far more memory than described above is a bug, too, and can go into a normal issue.
