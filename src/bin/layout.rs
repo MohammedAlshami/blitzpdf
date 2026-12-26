@@ -1,6 +1,6 @@
-//! Development tool: prints what `blitzpdf::layout` finds.
+//! Development tool: prints what `romapdf::layout` finds.
 //! layout FILE [chars|shapes|pictures|links|outline|roles|sum|bench]
-use blitzpdf::layout::{layout, Gap};
+use romapdf::layout::{layout, Gap};
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +35,7 @@ fn main() {
     let mut o = std::io::BufWriter::new(std::io::stdout());
     let _ = match what {
         "outline" => l.outline.iter().try_for_each(|h| writeln!(o, "{}{}\t{:?}", "  ".repeat(h.level), h.title, h.target)),
-        "tables" => blitzpdf::table::all(&l.pages).iter().enumerate().try_for_each(|(n, p)| {
+        "tables" => romapdf::table::all(&l.pages).iter().enumerate().try_for_each(|(n, p)| {
             p.iter().try_for_each(|t| {
                 writeln!(o, "## page {} {} rows {} cols {} header {}\t{}", n + 1, t.label, t.rows, t.cols, t.header, t.caption)?;
                 t.grid().iter().try_for_each(|r| writeln!(o, "{}", r.join("\t")))
@@ -45,7 +45,7 @@ fn main() {
         "images" => {
             let dir = std::path::Path::new(a.get(2).map_or(".", |s| s));
             std::fs::create_dir_all(dir).expect("folder");
-            let doc = blitzpdf::Doc::open(&data).expect("open");
+            let doc = romapdf::Doc::open(&data).expect("open");
             let mut seen = std::collections::HashSet::new();
             l.pages.iter().enumerate().try_for_each(|(n, p)| {
                 p.pictures.iter().filter(|x| x.object != 0).try_for_each(|x| {
@@ -53,7 +53,7 @@ fn main() {
                         return Ok(());
                     }
                     let name = format!("p{}-{}", n + 1, x.object);
-                    match blitzpdf::image::image(&doc, x.object) {
+                    match romapdf::image::image(&doc, x.object) {
                         Some(i) => {
                             std::fs::write(dir.join(format!("{name}.{}", i.ext)), &i.data)?;
                             writeln!(o, "{name}.{}\t{}x{}\t{} bytes", i.ext, i.width, i.height, i.data.len())
@@ -70,8 +70,8 @@ fn main() {
         }
         // Every glyph shown, drawn as text. For checking `outline`.
         "glyphs" => {
-            use blitzpdf::outline::{picture, Program, SIDE};
-            let doc = blitzpdf::Doc::open(&data).expect("open");
+            use romapdf::outline::{picture, Program, SIDE};
+            let doc = romapdf::Doc::open(&data).expect("open");
             let mut seen = std::collections::BTreeMap::new();
             for c in l.pages.iter().flat_map(|p| &p.chars) {
                 let e = seen.entry((c.font, c.code)).or_insert((c.ch, (c.x1 - c.x0) / c.size.max(0.01), 0));

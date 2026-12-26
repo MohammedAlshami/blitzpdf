@@ -1,8 +1,12 @@
 # Changelog
 
-What changes for people who use blitzpdf. The newest is on top; [semver](https://semver.org) applies.
+What changes for people who use romapdf. The newest is on top; [semver](https://semver.org) applies.
 
 ## 0.3.0 - 2026-12-27
+
+### New name
+- The project is now called romapdf. It was blitzpdf until 0.2.0, a name that several other programs have. Old: `import blitzpdf`,
+  `require("blitzpdf")`, `blitzpdf::extract`. New: the same with `romapdf`. Nothing else about them has changed.
 
 ### Better text
 - Arabic, Hebrew, Persian and Urdu: lines are put together from the place of every letter. Vowel marks stay on their letters, words are

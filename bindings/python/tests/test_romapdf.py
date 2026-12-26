@@ -6,7 +6,7 @@ import threading
 import unittest
 from pathlib import Path
 
-import blitzpdf
+import romapdf
 
 
 def pdf(*pages: str) -> bytes:
@@ -28,7 +28,7 @@ def pdf(*pages: str) -> bytes:
 
 class Extract(unittest.TestCase):
     def test_pages(self):
-        doc = blitzpdf.extract(pdf("Hello world", "Second page"))
+        doc = romapdf.extract(pdf("Hello world", "Second page"))
         self.assertEqual(doc.page_count, 2)
         self.assertEqual([p.strip() for p in doc], ["Hello world", "Second page"])
         self.assertEqual(doc[1].strip(), "Second page")
@@ -42,23 +42,23 @@ class Extract(unittest.TestCase):
             with open(path, "rb") as f:
                 sources = [data, bytearray(data), memoryview(data), io.BytesIO(data), str(path), path, f]
                 for s in sources:
-                    self.assertEqual(blitzpdf.extract(s).text.strip(), "caf\xe9")
-            self.assertEqual(blitzpdf.extract_many([path])[0].text.strip(), "caf\xe9")
+                    self.assertEqual(romapdf.extract(s).text.strip(), "caf\xe9")
+            self.assertEqual(romapdf.extract_many([path])[0].text.strip(), "caf\xe9")
 
     def test_errors(self):
         for bad in (b"", b"not a pdf", b"%PDF-1.4"):
-            with self.assertRaises(blitzpdf.PDFError):
-                blitzpdf.extract(bad)
+            with self.assertRaises(romapdf.PDFError):
+                romapdf.extract(bad)
         with self.assertRaises(FileNotFoundError):
-            blitzpdf.extract("/no/such/file.pdf")
+            romapdf.extract("/no/such/file.pdf")
         with self.assertRaises(TypeError):
-            blitzpdf.extract(5)
+            romapdf.extract(5)
         with self.assertRaises(TypeError):
-            blitzpdf.extract(io.StringIO("x"))
+            romapdf.extract(io.StringIO("x"))
         with self.assertRaises(TypeError):
-            blitzpdf.extract_many("one.pdf")
+            romapdf.extract_many("one.pdf")
         with self.assertRaises(ValueError):
-            blitzpdf.extract(pdf("x"), threads=-1)
+            romapdf.extract(pdf("x"), threads=-1)
 
     def test_many(self):
         with tempfile.TemporaryDirectory() as d:
@@ -67,21 +67,21 @@ class Extract(unittest.TestCase):
                 paths.append(os.path.join(d, f"{k}.pdf"))
                 Path(paths[-1]).write_bytes(b"broken" if k == 7 else pdf(f"File {k}"))
             paths.append(os.path.join(d, "missing.pdf"))
-            got = blitzpdf.extract_many(paths)
+            got = romapdf.extract_many(paths)
         self.assertEqual(len(got), 41)
         for k, r in enumerate(got):
             if k in (7, 40):
-                self.assertIsInstance(r, blitzpdf.PDFError)
+                self.assertIsInstance(r, romapdf.PDFError)
             else:
                 self.assertEqual(r.text.strip(), f"File {k}")
-        self.assertEqual(blitzpdf.extract_many([]), [])
+        self.assertEqual(romapdf.extract_many([]), [])
 
     def test_from_many_python_threads(self):
         data, bad = [pdf(f"Text {k}") for k in range(8)], []
 
         def work(k):
             for _ in range(200):
-                if blitzpdf.extract(data[k]).text.strip() != f"Text {k}":
+                if romapdf.extract(data[k]).text.strip() != f"Text {k}":
                     bad.append(k)
 
         threads = [threading.Thread(target=work, args=(k,)) for k in range(8)]
@@ -90,9 +90,9 @@ class Extract(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_tables(self):
-        self.assertEqual(blitzpdf.tables(pdf("No table here")), [])
+        self.assertEqual(romapdf.tables(pdf("No table here")), [])
 
 
 if __name__ == "__main__":
-    print(sys.version, blitzpdf._lib._name)
+    print(sys.version, romapdf._lib._name)
     unittest.main()

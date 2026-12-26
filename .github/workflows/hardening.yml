@@ -59,7 +59,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo build --release --bins --example fuzz
       - name: Small files that cost much
-        run: python3 tools/hostile/bombs.py target/release/blitzpdf target/release/layout
+        run: python3 tools/hostile/bombs.py target/release/romapdf target/release/layout
       - name: Damaged files
         run: |
           python3 tools/hostile/mutate.py target/pack "$FILES" "${SEED}000000"

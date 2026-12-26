@@ -4,7 +4,7 @@ Version numbers follow [semver](https://semver.org). Before 1.0 a change of the 
 that comes out differently on purpose is not a break, but it must be in the changelog.
 
 1. `main` is green, and no open issue is marked as a security problem.
-2. Correct and fast: `bash race/check.sh REF tmp` against the last release, and `python3 race/ab.py REF target/release/blitzpdf`, with
+2. Correct and fast: `bash race/check.sh REF tmp` against the last release, and `python3 race/ab.py REF target/release/romapdf`, with
    and without `-t 0`. No slowdown over 3% that is not explained in the changelog.
 3. Safe: the damaged files of [CONTRIBUTING.md](../CONTRIBUTING.md#hostile-files) with a seed never used before and at least 100,000
    files, once with AddressSanitizer.

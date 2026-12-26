@@ -1,4 +1,4 @@
-"""families.py BLITZ : one small PDF per predefined CMap, real text encoded with Python's codecs, so the expected
+"""families.py BINARY : one small PDF per predefined CMap, real text encoded with Python's codecs, so the expected
 output is known; the same files through PDFium and MuPDF. Prints what each gets wrong."""
 import os,sys,subprocess,unicodedata
 import pypdfium2,pymupdf
@@ -40,10 +40,10 @@ if __name__=="__main__":
                 nm=f"{name}-{v}" if name else v
                 c=b"BT /F1 12 Tf 300 700 Td "+lit(s)+b" Tj ET BT /F1 12 Tf 200 700 Td <"+s.hex().encode()+b"> Tj ET"
                 g=outs(pdf(c,b"/"+nm.encode(),coll.encode())); n+=1; bad=[]
-                for k,(who,t) in enumerate(zip(("blitz","pdfium","mupdf"),g)):
+                for k,(who,t) in enumerate(zip(("ours","pdfium","mupdf"),g)):
                     if sq(t)==sq(txt)*2: ok[k]+=1
                     else: bad.append(f"{who}: {''.join(t.split())[:45]!r}")
                 lines=[l for l in g[0].split("\n") if l.strip()]
                 if len(lines)!=(2 if v=="V" else 1) and v=="V": bad.append(f"lines {len(lines)}")
                 if bad: print(nm,"|",sq(txt)[:20],"|"," ".join(bad))
-    print(n,"CMaps; right: blitz %d pdfium %d mupdf %d"%tuple(ok))
+    print(n,"CMaps; right: ours %d pdfium %d mupdf %d"%tuple(ok))

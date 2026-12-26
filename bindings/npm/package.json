@@ -1,16 +1,16 @@
 {
-  "name": "blitzpdf",
+  "name": "romapdf",
   "version": "0.3.0",
-  "description": "Very fast PDF text extraction for Node.js, Next.js and the browser",
+  "description": "Very fast PDF text extraction (PDF to text) for Node.js, Next.js and the browser",
   "license": "MIT",
   "type": "module",
-  "homepage": "https://mohammedalshami.github.io/blitzpdf/",
+  "homepage": "https://mohammedalshami.github.io/romapdf/",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MohammedAlshami/blitzpdf.git",
+    "url": "git+https://github.com/MohammedAlshami/romapdf.git",
     "directory": "bindings/npm"
   },
-  "keywords": ["pdf", "text", "extract", "parser", "nextjs", "wasm"],
+  "keywords": ["pdf", "pdf-to-text", "text-extraction", "pdf-parser", "nextjs", "wasm", "rag", "llm"],
   "sideEffects": false,
   "engines": { "node": ">=18" },
   "files": ["dist"],
@@ -26,6 +26,6 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/blitzpdf.test.mjs"
+    "test": "node --test test/romapdf.test.mjs"
   }
 }

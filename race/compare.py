@@ -1,7 +1,7 @@
 """Speed + accuracy vs. the saved PDFium and MuPDF output (run baseline.py first)."""
 import subprocess,glob,os,unicodedata,collections,sys
 from rapidfuzz.distance import Indel
-B="target/release/blitzpdf"
+B="target/release/romapdf"
 def norm(s): return unicodedata.normalize("NFKC",s.replace("\x02","-").replace("\ufffe","-").replace("\u00ad","-"))
 def words(a,b):
     A,B=collections.Counter(a.split()),collections.Counter(b.split()); n=sum((A&B).values()); return n,sum(A.values()),sum(B.values())

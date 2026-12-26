@@ -1,4 +1,4 @@
-//! blitzpdf: PDF text extraction with no dependencies beyond std.
+//! romapdf: PDF text extraction with no dependencies beyond std.
 #[macro_use]
 #[doc(hidden)]
 pub mod prof;
@@ -67,7 +67,7 @@ fn job(
     data: &[u8],
     mut run: impl for<'d> FnMut(&'d Doc<'d>, &'d [Leaf<'d>]) -> Done,
 ) -> Result<Done, &'static str> {
-    let prof = std::env::var_os("BLITZ_PROF").is_some();
+    let prof = std::env::var_os("ROMAPDF_PROF").is_some();
     // Not asked for unless wanted: WebAssembly has no clock.
     let t0 = prof.then(std::time::Instant::now);
     let since = || t0.map_or(Default::default(), |t| t.elapsed());

@@ -1,4 +1,4 @@
-"""rtl.py BLITZ : right-to-left text in the ways producers store it; what each extractor makes of it."""
+"""rtl.py BINARY : right-to-left text in the ways producers store it; what each extractor makes of it."""
 import sys
 sys.path.insert(0,"tools/cjk"); from families import pdf,outs
 from cases import st,tu,TU,T0
@@ -17,4 +17,4 @@ C=[("Hebrew, visual, one string",[(100,he[::-1])],he),("Hebrew, visual, word by 
  ("Hebrew, LOGICAL order drawn rightwards",[(100,he)],he),("brackets, visual",[(100,")םולש( ןכ")],"כן (שלום)")]
 if __name__=="__main__":
     for n,i,want in C:
-        g=outs(doc(i)); print(f"{n:42} logical text {want!r}"); [print(f"    {w:7}{'LOGICAL' if ' '.join(t.split())==want else 'as drawn' if ''.join(t.split())==''.join(''.join(s for _,s in sorted(i)).split()) else 'other':9}{t.strip()!r}") for w,t in zip(("blitz","pdfium","mupdf"),g)]
+        g=outs(doc(i)); print(f"{n:42} logical text {want!r}"); [print(f"    {w:7}{'LOGICAL' if ' '.join(t.split())==want else 'as drawn' if ''.join(t.split())==''.join(''.join(s for _,s in sorted(i)).split()) else 'other':9}{t.strip()!r}") for w,t in zip(("ours","pdfium","mupdf"),g)]

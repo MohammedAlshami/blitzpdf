@@ -42,7 +42,7 @@ fn names(files: &[&OsStr]) -> Vec<String> {
 fn write_file(path: &std::path::Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let part = path.with_file_name(format!(".blitzpdf-{}-{n}.part", std::process::id()));
+    let part = path.with_file_name(format!(".romapdf-{}-{n}.part", std::process::id()));
     // `create_new` follows no link either, and never opens what is there.
     let mut f = std::fs::File::create_new(&part)?;
     let r = fill(&mut f).and_then(|_| std::fs::rename(&part, path));
@@ -66,7 +66,7 @@ fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
         inputs.extend(identity(std::path::Path::new(f)));
     }
     let good = std::sync::atomic::AtomicBool::new(true);
-    blitzpdf::extract_many(
+    romapdf::extract_many(
         &sizes,
         threads,
         |k| Map::open(files[k]),
@@ -106,11 +106,11 @@ fn identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
 fn parts(path: &OsStr, threads: usize, tables: bool, images: Option<&OsStr>) -> Result<(), String> {
     use std::io::Write;
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let doc = blitzpdf::layout::layout(&data, threads)?;
+    let doc = romapdf::layout::layout(&data, threads)?;
     let mut out = std::io::BufWriter::new(std::io::stdout());
     let mut say = |s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
     if tables {
-        for (n, t) in blitzpdf::table::all(&doc.pages).iter().enumerate().flat_map(|(n, p)| p.iter().map(move |t| (n, t))) {
+        for (n, t) in romapdf::table::all(&doc.pages).iter().enumerate().flat_map(|(n, p)| p.iter().map(move |t| (n, t))) {
             say(format!("# page {}: {}", n + 1, t.caption))?;
             for r in t.grid() {
                 say(r.join("\t"))?;
@@ -120,14 +120,14 @@ fn parts(path: &OsStr, threads: usize, tables: bool, images: Option<&OsStr>) -> 
     }
     if let Some(dir) = images {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let pdf = blitzpdf::Doc::open(&data)?;
+        let pdf = romapdf::Doc::open(&data)?;
         let mut seen = std::collections::HashSet::new();
         for (n, p) in doc.pages.iter().enumerate() {
             for x in p.pictures.iter().filter(|x| x.object != 0) {
                 if !seen.insert(x.object) {
                     continue;
                 }
-                let Some(i) = blitzpdf::image::image(&pdf, x.object) else { continue };
+                let Some(i) = romapdf::image::image(&pdf, x.object) else { continue };
                 let name = format!("page{}-{}.{}", n + 1, x.object, i.ext);
                 write_file(&std::path::Path::new(dir).join(&name), |f| f.write_all(&i.data)).map_err(|e| e.to_string())?;
                 say(format!("{name}\t{}x{}", i.width, i.height))?;
@@ -209,7 +209,7 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
         return !batch(out, &files, threads) as i32;
     }
     let Some(path) = path else {
-        eprintln!("usage: blitzpdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]\n       blitzpdf --batch FOLDER [-t THREADS] FILES.pdf...");
+        eprintln!("usage: romapdf FILE.pdf [-t THREADS] [--bench RUNS] [--tables] [--images FOLDER]\n       romapdf --batch FOLDER [-t THREADS] FILES.pdf...");
         return 2;
     };
     if tables || images.is_some() {
@@ -219,17 +219,17 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
         }
         return 0;
     }
-    let run = || -> Result<blitzpdf::Text, String> {
+    let run = || -> Result<romapdf::Text, String> {
         let m = Map::open(path).map_err(|e| e.to_string())?;
-        let text = blitzpdf::extract(&m, threads)?;
+        let text = romapdf::extract(&m, threads)?;
         m.whole()?;
         Ok(text)
     };
     #[cfg(prof)]
-    if std::env::var_os("BLITZ_SAMPLE").is_some() {
-        blitzpdf::prof::sample::start();
+    if std::env::var_os("ROMAPDF_SAMPLE").is_some() {
+        romapdf::prof::sample::start();
         (0..bench.max(1)).for_each(|_| drop(run()));
-        blitzpdf::prof::sample::dump();
+        romapdf::prof::sample::dump();
         return 0;
     }
     if bench > 0 {
@@ -248,7 +248,7 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
     }
     let mut out = output();
     let done = Map::open(path).map_err(|e| e.to_string()).and_then(|m| {
-        let done = blitzpdf::extract_to(&m, threads, &mut *out).map_err(|e| e.to_string());
+        let done = romapdf::extract_to(&m, threads, &mut *out).map_err(|e| e.to_string());
         std::io::Write::flush(&mut *out).map_err(|e| e.to_string())?;
         m.whole()?; // the better explanation if both went wrong
         done
@@ -270,7 +270,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn links_are_not_followed() {
-        let dir = std::env::temp_dir().join(format!("blitzpdf-out-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("romapdf-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (own, out) = (dir.join("own"), dir.join("a.txt"));

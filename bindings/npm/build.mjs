@@ -7,7 +7,7 @@ execFileSync("cargo", ["build", "--release", "--locked", "--target", target], {
   cwd: at("../ffi"), stdio: "inherit",
   env: { ...process.env, RUSTFLAGS: "-Ctarget-feature=+simd128,+bulk-memory -Clink-arg=-zstack-size=4194304 -Cpanic=abort" },
 });
-const wasm = readFileSync(at(`../ffi/target/${target}/release/blitzpdf_ffi.wasm`)).toString("base64");
+const wasm = readFileSync(at(`../ffi/target/${target}/release/romapdf_ffi.wasm`)).toString("base64");
 const js = readFileSync(at("src/index.js"), "utf8"), types = readFileSync(at("src/index.d.ts"));
 const names = ["PDFError", "extract", "tables"];
 const cjs = js.replace(/^export /gm, "").replace('import("./wasm.js").then((m) => WebAssembly.compile(decode(m.default)))',

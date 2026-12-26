@@ -52,10 +52,10 @@ jobs:
         shell: bash
         run: |
           [ -z "$PLAT" ] || export _PYTHON_HOST_PLATFORM="$PLAT"
-          [ -z "$BLITZPDF_TARGET" ] || rustup target add "$BLITZPDF_TARGET"
+          [ -z "$ROMAPDF_TARGET" ] || rustup target add "$ROMAPDF_TARGET"
           cd bindings/python && python -m pip wheel --no-deps -w dist .
         env:
-          BLITZPDF_TARGET: ${{ matrix.target }}
+          ROMAPDF_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deploy }}
           PLAT: ${{ matrix.plat }}
       - name: Install and test
@@ -63,15 +63,15 @@ jobs:
         shell: bash
         run: |
           python -m pip install bindings/python/dist/*.whl
-          python bindings/python/tests/test_blitzpdf.py
-          BLITZPDF_PLAIN=1 python bindings/python/tests/test_blitzpdf.py
+          python bindings/python/tests/test_romapdf.py
+          ROMAPDF_PLAIN=1 python bindings/python/tests/test_romapdf.py
       - name: Install and test (translated by Rosetta)
         if: matrix.target
         run: |
           softwareupdate --install-rosetta --agree-to-license || true
           curl -sSfL https://astral.sh/uv/install.sh | sh
           ~/.local/bin/uv venv -p cpython-3.12-macos-x86_64-none x86 && ~/.local/bin/uv pip install -p x86/bin/python bindings/python/dist/*.whl
-          x86/bin/python bindings/python/tests/test_blitzpdf.py
+          x86/bin/python bindings/python/tests/test_romapdf.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.name }}
@@ -90,7 +90,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown && rustup default stable
       - run: cd bindings/npm && npm run build && npm test && npm pack
       - name: The oldest Node.js that must work
-        run: cd bindings/npm && npx -y node@18 --test test/blitzpdf.test.mjs
+        run: cd bindings/npm && npx -y node@18 --test test/romapdf.test.mjs
       - name: In a Next.js app, on the server and in the browser
         env:
           NEXT_TELEMETRY_DISABLED: 1

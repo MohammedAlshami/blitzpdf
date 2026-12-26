@@ -25,7 +25,7 @@ for l in sys.stdin:
     if m.get("executable") and m["target"]["name"] == sys.argv[1]: print(m["executable"])' $1; }
     P=$PATH; [ $k = asan ] && P=${NIGHTLY:-.}:$PATH
     cp "$(PATH=$P RUSTFLAGS=$F cargo $N build $T --example fuzz | exe fuzz)" tmp/fuzz-$k
-    cp "$(PATH=$P RUSTFLAGS=$F cargo $N test $T --lib --no-run | exe blitzpdf)" tmp/test-$k
+    cp "$(PATH=$P RUSTFLAGS=$F cargo $N test $T --lib --no-run | exe romapdf)" tmp/test-$k
     # Is somebody watching at all? A read out of bounds must end the program.
     for side in $(case $k in asan) echo behind before;; guard) echo behind;; front) echo before;; esac); do
         if tmp/fuzz-$k probe $side 2>/dev/null; then echo "$k does not notice a read $side the data"; exit 1; fi

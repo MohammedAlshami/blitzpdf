@@ -6,7 +6,7 @@
 //! after a crash; PACK.now says which file that was. A file that fails is
 //! written next to the pack. Prints one hash over all results: builds for
 //! different processors must agree on it.
-use blitzpdf::{extract, extract_many, extract_to, image, layout, table, Doc};
+use romapdf::{extract, extract_many, extract_to, image, layout, table, Doc};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::catch_unwind;
 use std::sync::Mutex;

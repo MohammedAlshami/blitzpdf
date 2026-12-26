@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "blitzpdf"
+name = "romapdf"
 version = "0.3.0"
 
 [[package]]
-name = "blitzpdf-ffi"
+name = "romapdf-ffi"
 version = "0.3.0"
 dependencies = [
- "blitzpdf",
+ "romapdf",
 ]
