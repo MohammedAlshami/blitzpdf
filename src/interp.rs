@@ -252,8 +252,6 @@ pub struct Scratch {
     content: Vec<Vec<u8>>,
     fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
     bytes: Vec<u8>,
-    /// The page before had right-to-left text.
-    right: bool,
 }
 
 impl Scratch {
@@ -261,7 +259,6 @@ impl Scratch {
     /// their object number, which means nothing there.
     pub fn next_doc(&mut self) {
         self.fonts.clear();
-        self.right = false;
     }
 }
 
@@ -509,26 +506,14 @@ impl<'d, 's> Interp<'d, 's> {
     /// its lines are put together from the places of the characters.
     pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &mut Vec<u8>, sc: &mut Scratch) {
         let start = out.len();
-        // After such a page the next is likely to be one too.
-        let mut tried = None;
-        if sc.right {
-            tried = rtl::page(doc, p);
-        }
-        if tried.is_none() {
-            Interp::read(doc, p, out, sc);
-            if !rtl::any_right(&out[start..]) {
-                sc.right = false;
-                return;
-            }
-            if !sc.right {
-                sc.right = true;
-                tried = rtl::page(doc, p);
-            }
-        }
-        if let Some(text) = tried {
-            out.truncate(start);
-            if doc.hold(text.len()) {
-                out.extend_from_slice(text.as_bytes());
+        Interp::read(doc, p, out, sc);
+        if rtl::any_right(&out[start..]) {
+            // Whatever the pages before were: any thread must get the same text.
+            if let Some(text) = rtl::page(doc, p) {
+                out.truncate(start);
+                if doc.hold(text.len()) {
+                    out.extend_from_slice(text.as_bytes());
+                }
             }
         }
     }
