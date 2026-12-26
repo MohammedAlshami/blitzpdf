@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub mod rtl;
+pub use rtl::is_right;
 mod wide;
 
 /// Readable bytes required after the content (SIMD loads may run over).
@@ -251,7 +252,7 @@ pub struct Scratch {
     content: Vec<Vec<u8>>,
     fonts: Vec<(u32, Arc<OnceLock<Font>>)>,
     bytes: Vec<u8>,
-    /// Right-to-left text has been met: pages need `Interp::back`.
+    /// The page before had right-to-left text.
     right: bool,
 }
 
@@ -303,15 +304,6 @@ pub struct Interp<'d, 's> {
     /// Matrices of the first `mats.len()` entries of `pending`: their text
     /// has already left the window.
     mats: Vec<M>,
-    /// Keep `back` and `trail`: see `page`.
-    track: bool,
-    /// Jumps to the left, and where they came from.
-    back: Vec<rtl::Back>,
-    trail: rtl::Trail,
-    /// What `trail` was before the last `separate`, and how often that ran:
-    /// it does so at most once between a checkpoint and its rollback.
-    trail_before: rtl::Trail,
-    separated: u32,
     /// Resource categories (fonts, XObjects) met on this page.
     found: Vec<Found<'d>>,
     /// How much text longer than five bytes per glyph this page may still
@@ -429,16 +421,31 @@ fn tokens_back(b: &[u8], mut i: usize) -> usize {
 impl<'d, 's> Interp<'d, 's> {
     /// Appends the text of page `p` to `out`.
     ///
-    /// Right-to-left text is put in order with notes on how the pen moved.
-    /// Few files need them and they cost 1%, so they are taken only from the
-    /// first page with such text on; that page is read again.
+    /// A page with right-to-left text is read again by the layout reader, and
+    /// its lines are put together from the places of the characters.
     pub fn page(doc: &'d Doc<'d>, p: &crate::doc::Page<'d>, out: &mut Vec<u8>, sc: &mut Scratch) {
         let start = out.len();
-        Interp::read(doc, p, out, sc);
-        if !sc.right && rtl::any_right(&out[start..]) {
-            sc.right = true;
-            out.truncate(start);
+        // After such a page the next is likely to be one too.
+        let mut tried = None;
+        if sc.right {
+            tried = rtl::page(doc, p);
+        }
+        if tried.is_none() {
             Interp::read(doc, p, out, sc);
+            if !rtl::any_right(&out[start..]) {
+                sc.right = false;
+                return;
+            }
+            if !sc.right {
+                sc.right = true;
+                tried = rtl::page(doc, p);
+            }
+        }
+        if let Some(text) = tried {
+            out.truncate(start);
+            if doc.hold(text.len()) {
+                out.extend_from_slice(text.as_bytes());
+            }
         }
     }
 
@@ -450,7 +457,6 @@ impl<'d, 's> Interp<'d, 's> {
         let mut it = Interp {
             doc,
             page_start: start,
-            track: sc.right,
             active: Vec::new(),
             page_res: p.resources,
             stand_in: std::ptr::null(),
@@ -483,10 +489,6 @@ impl<'d, 's> Interp<'d, 's> {
             seen: true,
             pending: Vec::new(),
             mats: Vec::new(),
-            back: Vec::new(),
-            trail: Default::default(),
-            trail_before: Default::default(),
-            separated: 0,
             found: Vec::new(),
             long_left: 1 << 24,
             actual: None,
@@ -516,9 +518,6 @@ impl<'d, 's> Interp<'d, 's> {
             it.run(&mut buf, &mut cur, true);
         }
         it.sc.content.push(buf);
-        if it.track {
-            it.reading_order();
-        }
         it.keep();
     }
 
@@ -993,8 +992,6 @@ impl<'d, 's> Interp<'d, 's> {
             }
             return self.out.truncate(at);
         }
-        // It is in reading order; what is on the page is turned around later.
-        let text = rtl::glyph_text(&text).unwrap_or(text);
         // Nothing visible (or nothing to say): what is there is good enough.
         let lead = match seg.iter().position(|b| shown(&b)) {
             Some(k) => k,
@@ -1187,33 +1184,14 @@ impl<'d, 's> Interp<'d, 's> {
         if !over {
             self.at = (x, y);
         }
-        if self.track {
-            self.trail_before = self.trail;
-            self.separated = self.separated.wrapping_add(1);
-        }
         if self.out.len() == self.page_start {
-            self.trail = rtl::Trail { piece: (x, y), run: (x, y), open: false };
             self.run_at = self.page_start;
             return None;
-        }
-        if self.trail.open {
-            self.close();
         }
         let (dx, dy) = (x - self.end.0, y - self.end.1);
         let along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
         let across = (dy * ux - dx * uy).abs() / len;
         let last = self.out[self.out.len() - 1];
-        if self.track {
-            let left = along < -0.16 * r && across <= 0.6 * r;
-            if left {
-                self.went_back((ux / (len * r), uy / (len * r)));
-            }
-            if left || across > 0.6 * r {
-                self.trail.piece = (x, y);
-                self.trail.open = left;
-            }
-            self.trail.run = (x, y);
-        }
         if across > 0.6 * r || along < -r {
             if last != b'\n' {
                 self.out.push(b'\n');
@@ -1454,21 +1432,10 @@ impl<'d, 's> Interp<'d, 's> {
             }
         }
         let mut over = None;
-        // Where the string before began, in thousandths from the start of the run.
-        let mut before = 0f32;
         let mut i = start + 1;
 while i < end {
             match b[i] {
                 b'(' | b'<' => {
-                    // A number that takes the pen back past the string before is a
-                    // jump, which right-to-left text needs to know about.
-                    let here = r.w as f32 + kern;
-                    let jumped = self.track && r.n != 0 && (here - before) * down < -100.0;
-                    before = if jumped { 0.0 } else { here };
-                    if jumped {
-                        self.advance(&r, kern, gap);
-                        (r.w, r.n, r.sp, kern, self.moved) = (0, 0, 0, 0.0, true);
-                    }
                     if self.moved {
                         self.note_end();
                         // A leading kern shifts where the run really starts.
@@ -1539,7 +1506,6 @@ while i < end {
         Undo {
             len: self.out.len(),
             pen: (self.adv, self.tail, self.end, self.dirty, self.vert),
-            separated: self.separated,
             size: self.size,
             moved: self.moved,
             run: (self.at, self.run_at),
@@ -1552,20 +1518,12 @@ while i < end {
         (self.adv, self.tail, self.end, self.dirty, self.vert) = u.pen;
         (self.size, self.moved) = (u.size, u.moved);
         (self.at, self.run_at) = u.run;
-        if self.separated != u.separated {
-            self.separated = u.separated;
-            self.trail = self.trail_before;
-            while self.back.last().is_some_and(|b| b.pos >= u.len) {
-                self.back.pop();
-            }
-        }
     }
 }
 
 struct Undo {
     len: usize,
     pen: (f32, f32, (f32, f32), bool, bool),
-    separated: u32,
     size: f32,
     moved: bool,
     run: ((f32, f32), usize),

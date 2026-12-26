@@ -334,6 +334,8 @@ struct Reader<'d, 'a> {
     doc: &'d Doc<'d>,
     all: &'a Fonts,
     hidden_layers: &'a HashSet<u32>,
+    /// Only what is not on the page counts as hidden.
+    plain: bool,
     fonts: Vec<(Cell, u16, bool)>,
     by_object: HashMap<u32, usize>,
     out: Page,
@@ -391,12 +393,38 @@ impl<'d> Res<'d> {
     }
 }
 
+/// The characters of a page for `rtl::compose`: all that plain text has, also
+/// the text layer of a scan. What is not on the page is marked as hidden, and
+/// a glyph without any meaning has the character 0.
+pub(crate) fn letters<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>) -> Vec<Char> {
+    let (fonts, none) = (Fonts::default(), HashSet::new());
+    let (r, _) = read(doc, p, &fonts, &none, true);
+    doc.release(CHAR * r.paid);
+    r.out.chars
+}
+
 fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Nav<'d>) -> Page {
+    let (mut r, ctm) = read(doc, p, all, &nav.hidden, false);
+    let (width, height) = (r.out.width, r.out.height);
+    // Characters are paid for in lots: a page with few takes no more than they need.
+    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
+    let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
+    if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
+        r.out = Page { width, height, ..Page::default() };
+    }
+    r.out.links = nav.links(p.dict, &ctm);
+    fix_type3(&mut r.out.chars, all);
+    spread(&mut r.out.chars);
+    r.out
+}
+
+fn read<'d, 'a>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &'a Fonts, hidden_layers: &'a HashSet<u32>, plain: bool) -> (Reader<'d, 'a>, M) {
     let (ctm, width, height) = view(doc, p.dict);
     let mut r = Reader {
         doc,
         all,
-        hidden_layers: &nav.hidden,
+        hidden_layers,
+        plain,
         fonts: Vec::new(),
         by_object: HashMap::new(),
         out: Page { width, height, ..Page::default() },
@@ -443,16 +471,7 @@ fn page<'d>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &Fonts, nav: &crate::nav::Na
         }
     }
     r.run(&content, Res { list: vec![p.resources], maps: HashMap::new() });
-    // Characters are paid for in lots: a page with few takes no more than they need.
-    doc.release(CHAR * r.paid.saturating_sub(r.out.chars.len()));
-    let (drawn, seen) = (r.out.shapes.len() + r.out.pictures.len(), r.out.chars.len().saturating_sub(r.paid));
-    if !doc.hold(CHAR * seen + size_of::<Shape>() * drawn) {
-        r.out = Page { width, height, ..Page::default() };
-    }
-    r.out.links = nav.links(p.dict, &ctm);
-    fix_type3(&mut r.out.chars, all);
-    spread(&mut r.out.chars);
-    r.out
+    (r, ctm)
 }
 
 /// Type 3 fonts may be defined at any scale: judge the size by the widths.
@@ -769,7 +788,11 @@ impl<'d> Reader<'d, '_> {
         // the same and where it stands, so only short pieces are replaced.
         let one_line = old.iter().all(|c| (c.y - first.y).abs() < 0.6 * first.size);
         let text: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
-        let shown: Vec<char> = text.iter().copied().filter(|c| !c.is_whitespace()).collect();
+        let mut shown: Vec<char> = text.iter().copied().filter(|c| !c.is_whitespace()).collect();
+        // Characters stand from left to right, whatever their direction.
+        if shown.iter().copied().all(crate::interp::is_right) {
+            shown.reverse();
+        }
         if !one_line || shown.is_empty() || old.len() > 12 || old.iter().map(|c| c.ch).eq(shown.iter().copied()) {
             return;
         }
@@ -938,12 +961,13 @@ impl<'d> Reader<'d, '_> {
                 gap,
                 drawn,
                 fake_bold: st.mode == 2,
-                hidden: unseen || tiny || cropped(&st.clip, x, x2, y, size) || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
+                hidden: !self.plain && (unseen || tiny) || cropped(&st.clip, x, x2, y, size) || x.max(x2) < -1.0 || x > self.out.width + 1.0 || y < -1.0 || y > self.out.height + size,
                 color: if st.mode == 1 { st.stroke } else { st.fill },
                 guessed: false,
                 mcid,
             };
-            let first = text.chars().next().unwrap_or('\u{fffd}');
+            // Not a vowel mark, which the letter before may have as well.
+            let first = text.chars().find(|c| c.is_alphabetic()).or(text.chars().next()).unwrap_or('\u{fffd}');
             if self.printed_twice(first, x, y, size) {
                 continue;
             }
@@ -951,7 +975,7 @@ impl<'d> Reader<'d, '_> {
             let k = text.chars().count().max(1);
             let step = (one.x1 - one.x0) / k as f32;
             let x0 = one.x0;
-            for (j, ch) in text.chars().chain(text.is_empty().then_some('\u{fffd}')).enumerate() {
+            for (j, ch) in text.chars().chain(text.is_empty().then_some(if self.plain { '\0' } else { '\u{fffd}' })).enumerate() {
                 one.ch = ch;
                 one.x0 = x0 + step * j as f32;
                 one.x1 = one.x0 + step;
