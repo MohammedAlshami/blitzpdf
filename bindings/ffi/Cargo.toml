@@ -1,6 +1,6 @@
 [package]
 name = "blitzpdf-ffi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 description = "The C interface of blitzpdf, for the Python and npm packages"

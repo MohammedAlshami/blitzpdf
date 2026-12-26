@@ -29,7 +29,7 @@ decompressor, decryption, font decoder and page reader are all in this repositor
 ### Python
 
 ```bash
-pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.2.0
+pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.3.0
 ```
 
 ```python
@@ -44,7 +44,7 @@ Ready for Linux (x86-64 and ARM), macOS and Windows, Python 3.9 or newer. More i
 ### Node.js, Next.js and the browser
 
 ```bash
-npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.2.0/blitzpdf-0.2.0.tgz
+npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.3.0/blitzpdf-0.3.0.tgz
 ```
 
 ```js
@@ -150,7 +150,7 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 |---|---|
 | Scanned PDFs | No text comes out. That needs OCR, which is not planned |
 | Files that need a password | Not supported: they give a clear error |
-| Arabic and Hebrew | Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms |
+| Arabic and Hebrew | Put in reading order. Right in most files we know the text of, but vowel marks and Nastaliq script (Urdu) still have errors. Arabic stored as ready-shaped letters keeps those letter forms |
 | Tables | Only those with a caption ("Table 3 ..."), in English |
 | Headings, Markdown | Not produced |
 | ARM, macOS, Windows | Tested on every change, but not as fast on ARM, which has no hand-written vector code yet |

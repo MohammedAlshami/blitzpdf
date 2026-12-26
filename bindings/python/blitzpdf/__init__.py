@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterable, Iterator, List, Sequence, Tuple, Union
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Document", "PDFError", "Table", "extract", "extract_many", "tables"]
 
 Source = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview, BinaryIO]

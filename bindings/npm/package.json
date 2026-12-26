@@ -1,6 +1,6 @@
 {
   "name": "blitzpdf",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Very fast PDF text extraction for Node.js, Next.js and the browser",
   "license": "MIT",
   "type": "module",

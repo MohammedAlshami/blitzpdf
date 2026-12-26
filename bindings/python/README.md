@@ -3,7 +3,7 @@
 Very fast PDF text extraction. Written in Rust, no other packages needed.
 
 ```bash
-pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.2.0
+pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.3.0
 ```
 
 ```python

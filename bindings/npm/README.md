@@ -3,7 +3,7 @@
 Very fast PDF text extraction. Written in Rust and compiled to WebAssembly: no native build, no other packages, no bundler settings.
 
 ```bash
-npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.2.0/blitzpdf-0.2.0.tgz
+npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.3.0/blitzpdf-0.3.0.tgz
 ```
 
 ```js

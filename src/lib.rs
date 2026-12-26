@@ -523,4 +523,20 @@ mod tests {
         assert_eq!(show("[(A)220(Z)-220(B)] TJ"), "A\u{301}B");
         assert_eq!(show("(A) Tj 2 0 Td (Z) Tj 3 0 Td (B) Tj 7 0 Td (C) Tj"), "A\u{301}B C");
     }
+
+    /// A page that begins with a glyph without meaning and a gap: what comes out
+    /// must not depend on whether another page was read before it.
+    #[test]
+    fn pages_do_not_see_each_other() {
+        let content = "BT /F 10 Tf 50 700 Td [(\\001)-900(\\001)-900(A)] TJ ET";
+        let mut pdf = String::from("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n");
+        pdf += "2 0 obj<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 600 800]/Resources<</Font<</F 6 0 R>>>>>>endobj\n";
+        pdf += "3 0 obj<</Type/Page/Parent 2 0 R/Contents 5 0 R>>endobj\n4 0 obj<</Type/Page/Parent 2 0 R/Contents 5 0 R>>endobj\n";
+        pdf += &format!("5 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n", content.len());
+        pdf += "6 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 7 0 R>>endobj\n";
+        pdf += "7 0 obj<</Length 36>>stream\n1 beginbfchar <41> <0041> endbfchar  \nendstream endobj\ntrailer<</Root 1 0 R>>\n";
+        let text = super::extract(pdf.as_bytes(), 1).ok().unwrap().text;
+        let (a, b) = text.split_once('\u{c}').unwrap();
+        assert_eq!(a, b);
+    }
 }

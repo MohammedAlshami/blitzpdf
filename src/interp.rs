@@ -1564,7 +1564,8 @@ while i < end {
                             if back {
                                 wide &= r.w as f32 + kern - most > space;
                             }
-                            r.op = r.op.add((wide && last != b' ' && last != b'\n') as usize);
+                            // A line feed, or the form feed behind the page before.
+                            r.op = r.op.add((wide && last != b' ' && last.wrapping_sub(b'\n') > 2) as usize);
                         }
                     }
                     // A mark or the lower of two indices goes back over what was drawn:
