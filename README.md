@@ -26,7 +26,38 @@ decompressor, decryption, font decoder and page reader are all in this repositor
 
 ## Quick start
 
-You need [Rust](https://rustup.rs) and an x86-64 CPU with AVX2 (most since 2013). Developed and tested on Linux.
+### Python
+
+```bash
+pip install blitzpdf --find-links https://github.com/MohammedAlshami/blitzpdf/releases/expanded_assets/v0.2.0
+```
+
+```python
+import blitzpdf
+doc = blitzpdf.extract("paper.pdf")          # a path, bytes, or an open file
+print(doc.page_count, doc.text)
+results = blitzpdf.extract_many(["a.pdf", "b.pdf"])   # many files, all cores
+```
+
+Ready for Linux (x86-64 and ARM), macOS and Windows, Python 3.9 or newer. More in [bindings/python](bindings/python/README.md).
+
+### Node.js, Next.js and the browser
+
+```bash
+npm install https://github.com/MohammedAlshami/blitzpdf/releases/download/v0.2.0/blitzpdf-0.2.0.tgz
+```
+
+```js
+import { extract } from "blitzpdf";
+const { text, pages } = await extract(await readFile("paper.pdf"));   // or a File from a form
+```
+
+It is WebAssembly: nothing to compile, and it runs in route handlers and in client components. More, with a complete Next.js example,
+in [bindings/npm](bindings/npm/README.md).
+
+### The program
+
+You need [Rust](https://rustup.rs) and an x86-64 CPU with AVX2 (most since 2013). For other processors see below.
 
 ```bash
 git clone https://github.com/MohammedAlshami/blitzpdf
@@ -41,7 +72,8 @@ target/release/blitzpdf file.pdf --images out/  # pictures as JPEG, JPEG 2000, P
 target/release/blitzpdf --batch out/ *.pdf       # many files at once, one .txt each
 ```
 
-On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`. It works, but takes about 2 to 3 times as long.
+On an older x86-64 CPU, build with `RUSTFLAGS="-C target-cpu=x86-64" cargo build --release`; on ARM, with `RUSTFLAGS= cargo build
+--release`. It works, but takes about 2 to 3 times as long.
 
 ### As a Rust library
 
@@ -121,7 +153,7 @@ The full tour is in [docs/DESIGN.md](docs/DESIGN.md). Ideas that failed, with nu
 | Arabic and Hebrew | Put in reading order, except text that the file stores in an unusual drawing order. Arabic stored as ready-shaped letters keeps those letter forms |
 | Tables | Only those with a caption ("Table 3 ..."), in English |
 | Headings, Markdown | Not produced |
-| ARM, macOS, Windows | Not tested. Windows does not build |
+| ARM, macOS, Windows | Tested on every change, but not as fast on ARM, which has no hand-written vector code yet |
 
 See [ROADMAP.md](ROADMAP.md) for what comes next.
 

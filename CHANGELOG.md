@@ -13,6 +13,8 @@ What changes for people who use blitzpdf. The newest is on top; [semver](https:/
 - The test page limits how much it does at once, and sends a content security policy.
 
 ### Added
+- A Python package and an npm package (WebAssembly), see [bindings](bindings).
+- It builds and is tested on Windows, macOS and ARM.
 - Predefined Chinese, Japanese and Korean encodings, vertical text, Arabic and Hebrew in reading order.
 
 ## 0.1.0

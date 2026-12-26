@@ -51,12 +51,13 @@ jobs:
         if: "!matrix.linux"
         shell: bash
         run: |
+          [ -z "$PLAT" ] || export _PYTHON_HOST_PLATFORM="$PLAT"
           [ -z "$BLITZPDF_TARGET" ] || rustup target add "$BLITZPDF_TARGET"
           cd bindings/python && python -m pip wheel --no-deps -w dist .
         env:
           BLITZPDF_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deploy }}
-          _PYTHON_HOST_PLATFORM: ${{ matrix.plat }}
+          PLAT: ${{ matrix.plat }}
       - name: Install and test
         if: "!matrix.target"
         shell: bash
