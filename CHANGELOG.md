@@ -2,7 +2,7 @@
 
 What changes for people who use blitzpdf. The newest is on top; [semver](https://semver.org) applies.
 
-## Unreleased
+## 0.2.0 - 2026-12-26
 
 ### Security
 - Small files made for it could keep a core busy for minutes or hours, or fill the memory. The work and the memory for a document now
