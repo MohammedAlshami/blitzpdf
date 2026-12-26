@@ -432,13 +432,15 @@ fn run<'d>(doc: &'d Doc<'d>, leaves: &'d [Leaf<'d>], threads: usize, join: bool)
 #[cfg(test)]
 mod tests {
     /// One page with a font `F`, whose codes are read by `cmap`, without an index.
+    /// `Z` has no width, all other glyphs are half an em wide.
     fn page(cmap: &str, content: &str, properties: &str) -> String {
         let pdf = format!(
             "%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n\
              3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>/Properties<<{properties}>>>>>>endobj\n\
-             5 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R>>endobj\n\
+             5 0 obj<</Type/Font/Subtype/TrueType/BaseFont/X/ToUnicode 6 0 R/FirstChar 1/LastChar 126/Widths[{}]>>endobj\n\
              6 0 obj<</Length {}>>stream\n{cmap}\nendstream endobj\n4 0 obj<</Length {}>>stream\n{content}\nendstream endobj\n\
              trailer<</Root 1 0 R>>\n",
+            (1..127).map(|c| if c == b'Z' { "0 " } else { "500 " }).collect::<String>(),
             cmap.len(),
             content.len()
         );
@@ -505,5 +507,20 @@ mod tests {
         let zero = "/Span <</ActualText <FEFF200B>>> BDC ( ) Tj EMC";
         let got = page(cmap, &format!("BT /F 10 Tf 50 700 Td (A) Tj {zero} (B) Tj {zero} (C) Tj ( A) Tj ET"), "");
         assert_eq!(got, "ABC A");
+    }
+
+    #[test]
+    fn gaps_between_letters() {
+        let cmap = "5 beginbfchar <5A> <0301> <20> <0020> <41> <0041> <42> <0042> <43> <0043> endbfchar";
+        let show = |c: &str| page(cmap, &format!("BT /F 10 Tf 50 700 Td {c} ET"), "");
+        // A heading with room between its letters, and with more between its words.
+        assert_eq!(show("[(A)-250(B)-250(C)-250(A)-600(B)-250(C)-250(A)] TJ"), "ABCA BCA");
+        assert_eq!(show("[(A)-250(B)-250(C)-250( )-250(A)-250(B)] TJ"), "ABC AB");
+        // Words that happen to be short are still words.
+        assert_eq!(show("[(AB)-250(CA)-250(B)-250(ABC)-250(CA)] TJ"), "AB CA B ABC CA");
+        // A mark drawn a step back does not leave a gap behind it.
+        assert_eq!(show("[(A)220(Z)] TJ 5 0 Td (B) Tj"), "A\u{301}B");
+        assert_eq!(show("[(A)220(Z)-220(B)] TJ"), "A\u{301}B");
+        assert_eq!(show("(A) Tj 2 0 Td (Z) Tj 3 0 Td (B) Tj 7 0 Td (C) Tj"), "A\u{301}B C");
     }
 }

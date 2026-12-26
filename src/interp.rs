@@ -299,6 +299,11 @@ pub struct Interp<'d, 's> {
     /// Start of the last moved run: device position, offset in `out`.
     at: (f32, f32),
     run_at: usize,
+    /// Where the line had come to before the last run went back a little.
+    ahead: (f32, f32),
+    /// From what width on a gap parts words where all letters stand apart.
+    apart: f32,
+    stepped: bool,
     /// Content offsets of `cm` operators not applied yet.
     pending: Vec<u32>,
     /// Matrices of the first `mats.len()` entries of `pending`: their text
@@ -356,6 +361,80 @@ struct Found<'d> {
     dict: &'d [u8],
     /// Only for long dictionaries: charts can call 20000 images by name.
     index: Option<HashMap<&'d [u8], &'d [u8]>>,
+}
+
+/// Does the array that goes on at `i` begin with a single letter and a gap? It
+/// is asked for each one, and nearly all that begin with a letter have a kern
+/// in the other direction there.
+#[inline(always)]
+fn single(b: &[u8], i: usize) -> bool {
+    let Some(b) = b.get(i..i + 8) else { return false };
+    let gap = |k: usize| b[k] == b'-' || b[k] == b' ' && b[k + 1] == b'-';
+    b[0] == b'(' && (b[2] == b')' && gap(3) || b[1] == b'\\' && b[3] == b')' && gap(4)) || b[0] == b'<' && (b[5] == b'>' && gap(6) || b[3] == b'>' && gap(4))
+}
+
+/// Headings are set with room between all letters, each a string of its own in
+/// the array: `[(A)-250(N)-250(N)-250(U)...]`. From what width on is a gap one
+/// between words, in thousandths? 0 if this is no such array.
+#[cold]
+fn spread_by(b: &[u8], width: usize) -> f32 {
+    let (mut i, mut long, mut gap) = (1, 0, 0i32);
+    let (mut gaps, mut n) = ([0i32; 64], 0);
+    let mut first = true;
+    while i < b.len() && b[i] != b']' && n < gaps.len() {
+        match b[i] {
+            c @ (b'(' | b'<') => {
+                let from = i + 1;
+                let close = if c == b'(' { b')' } else { b'>' };
+                i = from;
+                while i < b.len() && b[i] != close {
+                    i += 1 + (b[i] == b'\\') as usize;
+                }
+                let s = &b[from.min(b.len())..i.min(b.len())];
+                let one = match (c, s) {
+                    (b'<', _) => s.len() <= 2 * width,
+                    (_, [b'\\', ..]) => s.len() <= 4,
+                    // Leaders and columns of digits are what they look like.
+                    (_, [x]) => !x.is_ascii_graphic() || x.is_ascii_alphabetic(),
+                    _ => s.len() <= width,
+                };
+                long += !one as usize;
+                // Most arrays that begin with a letter are plain text: "(T)80(he)".
+                if long > 0 && n < 4 {
+                    return 0.0;
+                }
+                if !std::mem::take(&mut first) {
+                    gaps[n] = gap;
+                    n += 1;
+                }
+                gap = 0;
+                i += 1;
+            }
+            b'0'..=b'9' | b'-' | b'.' => {
+                let minus = b[i] == b'-';
+                i += minus as usize;
+                let mut v = 0i32;
+                while let Some(d) = b.get(i).filter(|d| d.is_ascii_digit()) {
+                    v = (v * 10 + (d - b'0') as i32).min(100_000);
+                    i += 1;
+                }
+                if b.get(i) == Some(&b'.') {
+                    i += 1;
+                    while b.get(i).is_some_and(|d| d.is_ascii_digit()) {
+                        i += 1;
+                    }
+                }
+                gap = (gap + if minus { v } else { -v }).clamp(-1_000_000, 1_000_000);
+            }
+            _ => i += 1,
+        }
+    }
+    if n < 4 || long * 5 > n {
+        return 0.0;
+    }
+    let k = n / 3;
+    gaps[..n].sort_unstable();
+    if (70..600).contains(&gaps[k]) { gaps[k] as f32 + 146.0 } else { 0.0 }
 }
 
 /// Does the TJ array `b` take a wide character spacing `tc` back with a kern
@@ -467,6 +546,9 @@ impl<'d, 's> Interp<'d, 's> {
             stand_in: std::ptr::null(),
             at: (f32::MAX, 0.0),
             run_at: start,
+            ahead: (0.0, 0.0),
+            stepped: false,
+            apart: 0.0,
             out,
             sc,
             st: State {
@@ -734,7 +816,7 @@ impl<'d, 's> Interp<'d, 's> {
                     b'(' | b'<' if in_text => {
                         i = self.bet_string(b, i, end);
                     }
-                    b'[' if in_text => i = self.bet_array(b, i, end),
+                    b'[' if in_text => i = if single(b, i + 1) { self.bet_letters(b, i, end) } else { self.bet_array(b, i, end) },
                     b'(' | b'<' => (i, in_text) = stray(b, i, end),
                     // Dash patterns are common in drawings, and no text.
                     b'[' if !matches!(b[i + 1], b'0'..=b'9' | b']') => (i, in_text) = stray(b, i, end),
@@ -1170,6 +1252,25 @@ impl<'d, 's> Interp<'d, 's> {
         unsafe { self.out.set_len(len) };
     }
 
+    /// How far a run starts from the furthest point the line had come to, if it
+    /// goes back a little or the one before did: `along` is from the end of that.
+    #[cold]
+    #[inline(never)]
+    fn furthest(&mut self, (x, y): (f32, f32), (ux, uy): (f32, f32), len: f32, r: f32, along: f32) -> f32 {
+        let p = self.ahead;
+        let far = match self.stepped {
+            true => ((x - p.0) * ux + (y - p.1) * uy) / len * 1f32.copysign(self.st.fs * self.st.th),
+            false => f32::MAX,
+        };
+        // Another line: that point is of no use here.
+        let far = if far < -4.0 * r { f32::MAX } else { far };
+        self.stepped = along.min(far) < -0.02 * r;
+        if self.stepped && far >= along {
+            self.ahead = self.end;
+        }
+        along.min(far)
+    }
+
     /// Compares where this run starts with where the last one ended. Returns
     /// where the last run is in `out` if this one is printed on top of it.
     #[inline(always)]
@@ -1195,15 +1296,21 @@ impl<'d, 's> Interp<'d, 's> {
             return None;
         }
         let (dx, dy) = (x - self.end.0, y - self.end.1);
-        let along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
+        let mut along = (dx * ux + dy * uy) / len * 1f32.copysign(self.st.fs * self.st.th);
         let across = (dy * ux - dx * uy).abs() / len;
         let last = self.out[self.out.len() - 1];
         if across > 0.6 * r || along < -r {
+            self.stepped = false;
             if last != b'\n' {
                 self.out.push(b'\n');
             }
-        } else if along > 0.14 * r && last != b' ' && last != b'\n' {
-            self.out.push(b' ');
+        } else {
+            if along < -0.02 * r || self.stepped {
+                along = self.furthest((x, y), (ux, uy), len, r, along);
+            }
+            if along > 0.14 * r && last != b' ' && last != b'\n' {
+                self.out.push(b' ');
+            }
         }
         if !over {
             self.run_at = self.out.len();
@@ -1414,6 +1521,17 @@ impl<'d, 's> Interp<'d, 's> {
         j
     }
 
+    /// `bet_array` for one that begins with a single letter: it may be a heading.
+    #[cold]
+    #[inline(never)]
+    fn bet_letters(&mut self, b: &[u8], start: usize, end: usize) -> usize {
+        let wide = self.cur_font().is_some_and(|f| f.wide);
+        self.apart = spread_by(&b[start..end], 1 + wide as usize);
+        let i = self.bet_array(b, start, end);
+        self.apart = 0.0;
+        i
+    }
+
     /// `[ (text) kern (text) ... ] TJ`
     fn bet_array(&mut self, b: &[u8], start: usize, end: usize) -> usize {
         let Some(f) = self.cur_font() else { return lex::skip(&b[..end], start).max(start + 1) };
@@ -1429,7 +1547,7 @@ impl<'d, 's> Interp<'d, 's> {
         let mut r = self.begin();
         let (mut kern, mut gap) = (0f32, 0f32);
         // Character spacing widens every gap; tightly set lines need it counted.
-        let (mut space, mut loose) = (f.space, false);
+        let (mut space, mut loose) = (f.space.max(self.apart), false);
         if self.st.tc != 0.0 {
             let tc = 1000.0 * self.st.tc / self.st.fs;
             loose = tc > f.space && cancelled(&b[start..end], tc);
@@ -1437,6 +1555,7 @@ impl<'d, 's> Interp<'d, 's> {
                 space -= tc;
             }
         }
+        let (mut most, mut back) = (f32::MIN, false);
         let mut over = None;
         let mut i = start + 1;
 while i < end {
@@ -1456,8 +1575,18 @@ while i < end {
                         unsafe {
                             let last = *r.op.sub(1);
                             *r.op = b' ';
-                            r.op = r.op.add((gap * down > space && last != b' ' && last != b'\n') as usize);
+                            let mut wide = gap * down > space;
+                            if back {
+                                wide &= r.w as f32 + kern - most > space;
+                            }
+                            r.op = r.op.add((wide && last != b' ' && last != b'\n') as usize);
                         }
+                    }
+                    // A mark or the lower of two indices goes back over what was drawn:
+                    // the line has still come as far as it had.
+                    if gap < -100.0 && !f.vert && r.n != 0 {
+                        most = most.max(r.w as f32 + kern - gap);
+                        back = true;
                     }
                     gap = 0.0;
                     if loose {
@@ -1488,7 +1617,7 @@ while i < end {
             self.advance(&r, kern, gap);
             self.dirty = false;
         } else {
-            self.advance(&r, kern, gap);
+            self.advance(&r, kern, if back { gap.min(r.w as f32 + kern - most) } else { gap });
         }
         // A trailing kern may be a word space: let the next run decide.
         self.moved |= gap != 0.0;
