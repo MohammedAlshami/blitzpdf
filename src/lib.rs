@@ -479,4 +479,22 @@ mod tests {
         let cmap = "4 beginbfchar <61> <0661> <62> <066B> <63> <0662> <64> <0628> endbfchar";
         assert_eq!(page(cmap, "BT /F 10 Tf 50 700 Td (abc d) Tj ET", "").split_whitespace().last(), Some("\u{661}\u{66b}\u{662}"));
     }
+
+    /// Points, a blank glyph the pen goes back over, and pieces in any order.
+    #[test]
+    fn marks_and_pieces_of_a_line() {
+        let cmap = "6 beginbfchar <61> <05D0> <62> <05D1> <63> <05D2> <64> <05D3> <65> <05B8> <66> <200C> endbfchar";
+        let at = |x: i32, s: &str| format!("1 0 0 1 {x} 700 Tm {s} Tj ");
+        let font = "BT /F 10 Tf ";
+        // The width of every glyph is 5 (the font has none): the point is drawn over its letter.
+        let word = [at(100, "(c)"), at(105, "(b)"), at(110, "(a)")];
+        let mut orders = vec![word.concat(), [&word[2], &word[0], &word[1]].map(|s| s.as_str()).concat()];
+        orders.push([&word[2], &word[1], &word[0]].map(|s| s.as_str()).concat());
+        for o in orders {
+            assert_eq!(page(cmap, &format!("{font}{o}ET"), ""), "\u{5d0}\u{5d1}\u{5d2}", "{o}");
+        }
+        // Two words, the left one drawn first.
+        let two = page(cmap, &format!("{font}{}{}ET", at(100, "(dc)"), at(120, "(ba)")), "");
+        assert_eq!(two, "\u{5d0}\u{5d1} \u{5d2}\u{5d3}");
+    }
 }

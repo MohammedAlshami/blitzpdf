@@ -355,7 +355,36 @@ struct Reader<'d, 'a> {
     full: bool,
     open_forms: Vec<u32>,
     /// Characters already drawn, by place: finds text printed twice.
-    places: HashMap<(char, i32, i32), u32>,
+    places: HashMap<u64, u32, Quick>,
+}
+
+/// Hashes one number with a multiplication: the standard hash took a quarter of
+/// the time. The seed is random, so a file cannot be made to collide.
+#[derive(Clone)]
+struct Quick(u64);
+impl Default for Quick {
+    fn default() -> Quick {
+        static SEED: OnceLock<u64> = OnceLock::new();
+        Quick(*SEED.get_or_init(|| std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 1)))
+    }
+}
+impl std::hash::BuildHasher for Quick {
+    type Hasher = Quick;
+    fn build_hasher(&self) -> Quick {
+        self.clone()
+    }
+}
+impl std::hash::Hasher for Quick {
+    fn write(&mut self, b: &[u8]) {
+        b.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+    fn write_u64(&mut self, v: u64) {
+        let m = (self.0 ^ v) as u128 * 0x9e37_79b9_7f4a_7c15;
+        self.0 = m as u64 ^ (m >> 64) as u64;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// Resources by name, looked up once per content stream.
@@ -453,7 +482,7 @@ fn read<'d, 'a>(doc: &'d Doc<'d>, p: &DocPage<'d>, all: &'a Fonts, hidden_layers
         paid: 0,
         full: !doc.hold(0),
         open_forms: Vec::new(),
-        places: HashMap::new(),
+        places: HashMap::with_capacity_and_hasher(3000, Quick::default()),
     };
     let mut content = Vec::new();
     let mut add = |c: &[u8]| {
@@ -967,7 +996,10 @@ impl<'d> Reader<'d, '_> {
                 mcid,
             };
             // Not a vowel mark, which the letter before may have as well.
-            let first = text.chars().find(|c| c.is_alphabetic()).or(text.chars().next()).unwrap_or('\u{fffd}');
+            let mut first = text.chars().next().unwrap_or('\u{fffd}');
+            if text.len() > first.len_utf8() && !first.is_ascii() {
+                first = text.chars().find(|c| c.is_alphabetic()).unwrap_or(first);
+            }
             if self.printed_twice(first, x, y, size) {
                 continue;
             }
@@ -996,9 +1028,12 @@ impl<'d> Reader<'d, '_> {
         let cell = |v: f32| (v / 2.0).floor() as i32;
         let here = self.out.chars.len() as u32;
         let (cx, cy) = (cell(x), cell(y));
+        // A character has 21 bits. Places that differ by 2^21 cells are not
+        // told apart here, but below.
+        let key = |gx: i32, gy: i32| (ch as u64) << 43 | (gx as u64 & 0x3f_ffff) << 21 | gy as u64 & 0x1f_ffff;
         for gx in cell(x - near)..=cell(x + near).min(cell(x - near).saturating_add(8)) {
             for gy in cell(y - near)..=cell(y + near).min(cell(y - near).saturating_add(8)) {
-                if let Some(&k) = self.places.get(&(ch, gx, gy)) {
+                if let Some(&k) = self.places.get(&key(gx, gy)) {
                     if let Some(c) = self.out.chars.get_mut(k as usize) {
                         if c.ch == ch && (c.x0 - x).abs() < near && (c.y - y).abs() < near && (c.size - size).abs() < near {
                             c.fake_bold = true;
@@ -1008,7 +1043,7 @@ impl<'d> Reader<'d, '_> {
                 }
             }
         }
-        self.places.insert((ch, cx, cy), here);
+        self.places.insert(key(cx, cy), here);
         false
     }
 

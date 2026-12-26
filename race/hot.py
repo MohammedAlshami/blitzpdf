@@ -11,7 +11,7 @@ for l in o:
     elif cur: stack[cur].append(l)
 for a,n in c.items():
     s=stack.get(a,[]); fr=[(s[i],s[i+1].split(" (")[0]) for i in range(0,len(s)-1,2)]
-    mine=[(f,l) for f,l in fr if "pdf_reader/src" in l]
+    mine=[(f,l) for f,l in fr if "blitzpdf/src" in l]
     if not mine: fn["(outside) "+(fr[0][0] if fr else "?")]+=n; continue
     fn[mine[-1][0]]+=n; inl[mine[0][0]]+=n; ln[mine[0][1].split("/src/")[-1]+"  <- "+(mine[1][1].split("/src/")[-1] if len(mine)>1 else "")]+=n
 t=sum(c.values()); print("samples",t)

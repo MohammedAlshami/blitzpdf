@@ -23,7 +23,7 @@ jobs:
         include:
           - { name: linux-x86_64, os: ubuntu-latest, linux: manylinux2014_x86_64 }
           - { name: linux-aarch64, os: ubuntu-24.04-arm, linux: manylinux2014_aarch64 }
-          - { name: macos-arm64, os: macos-latest, deploy: "11.0" }
+          - { name: macos-arm64, os: macos-latest, deploy: "11.0", plat: macosx-11.0-arm64 }
           - { name: macos-x86_64, os: macos-latest, deploy: "10.13", target: x86_64-apple-darwin, plat: macosx-10.13-x86_64 }
           - { name: windows-x86_64, os: windows-latest }
     steps:

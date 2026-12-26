@@ -91,14 +91,16 @@ impl Letter {
     }
 }
 
-/// Is this a sign that belongs to a number it touches ("25%", "$3")?
-fn unit(c: char) -> bool {
-    matches!(c, '%' | '‰' | '$' | '€' | '£' | '¥' | '#' | '°')
+/// Is this a sign that belongs to a number it touches ("25%", "$3")? The rules
+/// for drawing text of both directions say so, but not behind Arabic letters:
+/// there it stands on the other side.
+fn unit(c: char, arabic: bool) -> bool {
+    !arabic && matches!(c, '%' | '‰' | '$' | '€' | '£' | '¥' | '#' | '°')
 }
 
 /// End of the left-to-right run that starts at `i`: words with what is between
 /// them, or a number.
-fn run_end(c: &[Letter], i: usize) -> usize {
+fn run_end(c: &[Letter], i: usize, arabic: bool) -> usize {
     let word = kind(c[i].c) == Kind::Left;
     let ascii = |k: usize| c.get(k).is_some_and(|c| c.c.is_ascii_digit());
     let (mut end, mut k) = (i + 1, i + 1);
@@ -109,12 +111,12 @@ fn run_end(c: &[Letter], i: usize) -> usize {
             Kind::Other if word => {}
             // Inside a number, one separator at a time.
             Kind::Other if end == k && matches!(c[k].c, '.' | ',' | ':' | '/' | '\u{66b}' | '\u{66c}') => {}
-            Kind::Other if end == k && c[k].c == '-' && ascii(k - 1) => {}
+            Kind::Other if end == k && c[k].c == '-' && !arabic && ascii(k - 1) => {}
             Kind::Other => break,
         }
         k += 1;
     }
-    if c.get(end).is_some_and(|x| unit(x.c)) && ascii(end - 1) {
+    if c.get(end).is_some_and(|x| unit(x.c, arabic)) && ascii(end - 1) {
         end += 1;
     }
     end
@@ -123,11 +125,12 @@ fn run_end(c: &[Letter], i: usize) -> usize {
 /// Turns around text of right-to-left direction, except runs of the other one.
 fn turn_around(c: &mut [Letter]) {
     let (n, mut i) = (c.len(), 0);
+    let arabic = c.iter().any(|x| is_right(x.c) && (0x600..0xfb1d).contains(&(x.c as u32)) || (x.c as u32) >= 0xfb50 && is_right(x.c));
     let (mut inside, mut outside) = (Vec::new(), Vec::new());
     while i < n {
         let number = |k: usize| c.get(k).is_some_and(|c| c.c.is_ascii_digit());
-        if matches!(kind(c[i].c), Kind::Left | Kind::Digit) || unit(c[i].c) && number(i + 1) {
-            let e = if unit(c[i].c) { run_end(c, i + 1) } else { run_end(c, i) };
+        if matches!(kind(c[i].c), Kind::Left | Kind::Digit) || unit(c[i].c, arabic) && number(i + 1) {
+            let e = run_end(c, i + unit(c[i].c, arabic) as usize, arabic);
             inside.push(n - e..n - i);
             i = e;
         } else {
@@ -291,7 +294,7 @@ fn line(all: &[&Char], page_right: bool) -> Vec<Letter> {
         let c = all[k];
         if let Some(run) = runs.last_mut() {
             let p = all[run[run.len() - 1]];
-            let near = 0.35 * p.size.max(c.size);
+            let near = 0.12 * p.size.max(c.size); // less than a full stop
             let (on, back) = ((c.x0 - p.x1).abs() < near, (c.x1 - p.x0).abs() < near);
             let next = match (on, back) {
                 (true, true) if way != 0 => way,
@@ -322,7 +325,7 @@ fn line(all: &[&Char], page_right: bool) -> Vec<Letter> {
     // Marks go to the letter they stand on.
     for (k, m) in all.iter().enumerate().filter(|&(k, _)| mark[k]) {
         let x = mid(k);
-        let next = (k + 1..all.len()).find(|&j| !mark[j]);
+        let next = (k + 1..all.len()).take(16).find(|&j| !mark[j]);
         // Part of a glyph with several characters, which stands left of its letter.
         let joined = m.x1 > m.x0 && next.is_some_and(|j| all[j].x0 == all[j - 1].x1 && all[j].font == m.font && all[j].code == m.code);
         let n = base.partition_point(|&b| mid(b) < x);
@@ -335,7 +338,7 @@ fn line(all: &[&Char], page_right: bool) -> Vec<Letter> {
         let near = n.saturating_sub(3)..(n + 3).min(base.len());
         // Programs that draw from left to right give the marks of Arabic before
         // their letter, those that go from letter to letter behind it.
-        let last = (0..k).rev().find(|&j| !mark[j]);
+        let last = (0..k).rev().take(16).find(|&j| !mark[j]);
         let forward = matches!((last, next), (Some(a), Some(b)) if mid(b) > mid(a)) && (m.ch as u32) >= 0x590;
         let drawn = if forward || last.is_none() { next } else { last };
         let touches = |&j: &usize| x > all[j].x0 - 0.3 * m.size && x < all[j].x1 + 0.3 * m.size && all[j].ch.is_alphabetic();
@@ -410,6 +413,10 @@ mod tests {
             ("(םולש) ןכ", "כן (שלום)"),
             (".(two) םולש", "שלום (two)."),
             ("3.5 םולש 24", "24 שלום 3.5"),
+            ("25% םולש", "שלום 25%"),
+            ("%25 ةبسن", "نسبة 25%"),
+            ("2021-2020 ماع", "عام 2020-2021"),
+            ("a-b.org عقوملا ةرايز", "زيارة الموقع a-b.org"),
             ("no letters 12", "no letters 12"),
         ] {
             let mut c: Vec<Letter> = drawn.chars().map(Letter::new).collect();
