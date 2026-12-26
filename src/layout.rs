@@ -812,7 +812,11 @@ impl<'d> Reader<'d, '_> {
         let chars = &mut self.out.chars;
         let from = from.min(chars.len());
         let old = &chars[from..];
-        let Some(&first) = old.first() else { return };
+        let Some(&first) = old.first() else {
+            // A blank glyph that stands for no blank.
+            self.blank &= !crate::interp::no_width(&text);
+            return;
+        };
         // Whole paragraphs may carry a replacement as well. Their glyphs say
         // the same and where it stands, so only short pieces are replaced.
         let one_line = old.iter().all(|c| (c.y - first.y).abs() < 0.6 * first.size);

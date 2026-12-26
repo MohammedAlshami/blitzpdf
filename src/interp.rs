@@ -418,6 +418,11 @@ fn tokens_back(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Is there something, but nothing that takes room?
+pub(crate) fn no_width(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}'))
+}
+
 impl<'d, 's> Interp<'d, 's> {
     /// Appends the text of page `p` to `out`.
     ///
@@ -981,8 +986,9 @@ impl<'d, 's> Interp<'d, 's> {
         let from = from.min(self.out.len());
         let seg = &self.out[from..];
         let shown = |b: &&u8| !matches!(**b, b' ' | b'\n');
-        // A blank glyph that stands for a soft hyphen is no blank.
-        if text == "\u{ad}" && seg.iter().all(|b| !shown(&b)) {
+        // A blank glyph that stands for a soft hyphen, or for a place where a
+        // web address may be broken, is no blank.
+        if no_width(&text) && seg.iter().all(|b| !shown(&b)) {
             let mut at = from;
             for i in from..self.out.len() {
                 if self.out[i] != b' ' {

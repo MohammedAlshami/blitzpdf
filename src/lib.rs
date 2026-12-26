@@ -497,4 +497,13 @@ mod tests {
         let two = page(cmap, &format!("{font}{}{}ET", at(100, "(dc)"), at(120, "(ba)")), "");
         assert_eq!(two, "\u{5d0}\u{5d1} \u{5d2}\u{5d3}");
     }
+
+    /// InDesign puts these between the letters of a web address.
+    #[test]
+    fn blank_that_stands_for_no_blank() {
+        let cmap = "4 beginbfchar <20> <0020> <41> <0041> <42> <0042> <43> <0043> endbfchar";
+        let zero = "/Span <</ActualText <FEFF200B>>> BDC ( ) Tj EMC";
+        let got = page(cmap, &format!("BT /F 10 Tf 50 700 Td (A) Tj {zero} (B) Tj {zero} (C) Tj ( A) Tj ET"), "");
+        assert_eq!(got, "ABC A");
+    }
 }
