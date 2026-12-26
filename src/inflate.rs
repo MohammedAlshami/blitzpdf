@@ -344,6 +344,7 @@ struct St<'a, 'b> {
     /// Output length at the last check for the end of the input.
     good: usize,
     /// In the pad: decode on into the zeros first, check afterwards.
+    #[allow(dead_code)] // only the fast code asks
     hope: bool,
 }
 

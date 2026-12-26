@@ -1,0 +1,31 @@
+{
+  "name": "blitzpdf",
+  "version": "0.2.0",
+  "description": "Very fast PDF text extraction for Node.js, Next.js and the browser",
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://mohammedalshami.github.io/blitzpdf/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MohammedAlshami/blitzpdf.git",
+    "directory": "bindings/npm"
+  },
+  "keywords": ["pdf", "text", "extract", "parser", "nextjs", "wasm"],
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "files": ["dist"],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" }
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/blitzpdf.test.mjs"
+  }
+}

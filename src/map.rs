@@ -9,6 +9,7 @@
 use std::fs::File;
 use std::path::Path;
 
+#[cfg(unix)]
 extern "C" {
     fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(a: *mut u8, n: usize) -> i32;
@@ -16,17 +17,23 @@ extern "C" {
 
 /// Ends with its owner: a batch may have thousands of files.
 pub struct Map {
+    #[cfg(unix)]
     data: &'static [u8],
+    /// Elsewhere it is a copy.
+    #[cfg(not(unix))]
+    data: Vec<u8>,
     file: File,
 }
 
 impl std::ops::Deref for Map {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.data
+        #[allow(clippy::needless_borrow)] // one of the two is a vector
+        &self.data
     }
 }
 
+#[cfg(unix)]
 impl Drop for Map {
     fn drop(&mut self) {
         if !self.data.is_empty() {
@@ -38,6 +45,15 @@ impl Drop for Map {
 }
 
 impl Map {
+    #[cfg(not(unix))]
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Map> {
+        let mut file = File::open(path)?;
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut data)?;
+        Ok(Map { data, file })
+    }
+
+    #[cfg(unix)]
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Map> {
         use std::os::fd::AsRawFd;
         let file = File::open(path)?;
