@@ -1,6 +1,6 @@
 [package]
 name = "blitzpdf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 default-run = "blitzpdf"
@@ -10,6 +10,7 @@ repository = "https://github.com/MohammedAlshami/blitzpdf"
 readme = "README.md"
 keywords = ["pdf", "text", "extract", "simd", "parser"]
 categories = ["text-processing", "parser-implementations"]
+exclude = ["bindings", "race", "tools/quality", ".github", "docs/images"]
 
 [dependencies]
 

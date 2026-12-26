@@ -2,7 +2,7 @@
 
 What changes for people who use blitzpdf. The newest is on top; [semver](https://semver.org) applies.
 
-## Unreleased
+## 0.2.0 - 2026-12-26
 
 ### Security
 - Small files made for it could keep a core busy for minutes or hours, or fill the memory. The work and the memory for a document now
@@ -13,6 +13,8 @@ What changes for people who use blitzpdf. The newest is on top; [semver](https:/
 - The test page limits how much it does at once, and sends a content security policy.
 
 ### Added
+- A Python package and an npm package (WebAssembly), see [bindings](bindings).
+- It builds and is tested on Windows, macOS and ARM.
 - Predefined Chinese, Japanese and Korean encodings, vertical text, Arabic and Hebrew in reading order.
 
 ## 0.1.0

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blitzpdf"
+description = "Very fast PDF text extraction"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dynamic = ["version"]
+keywords = ["pdf", "text", "extract", "parser"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://mohammedalshami.github.io/blitzpdf/"
+Source = "https://github.com/MohammedAlshami/blitzpdf"
+
+[tool.setuptools]
+packages = ["blitzpdf"]
+
+[tool.setuptools.dynamic]
+version = { file = "VERSION" }

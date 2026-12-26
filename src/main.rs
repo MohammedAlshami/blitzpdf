@@ -1,11 +1,11 @@
-#![cfg_attr(not(test), no_main)] // the test harness brings its own
+#![cfg_attr(all(unix, not(test)), no_main)] // the test harness brings its own
 mod map;
 
 use map::Map;
-use std::ffi::{CStr, OsStr};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsStr;
 use std::time::Instant;
 
+#[cfg(unix)]
 extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
@@ -15,7 +15,11 @@ extern "C" {
 /// Names for the output files: `a.pdf` becomes `a.txt`. Files that share a name
 /// get their directories in front, and a number if that is not enough.
 fn names(files: &[&OsStr]) -> Vec<String> {
-    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    let files: Vec<String> = files
+        .iter()
+        .map(|f| f.to_string_lossy().into_owned())
+        .map(|f| if cfg!(windows) { f.replace('\\', "/").replace(':', "") } else { f })
+        .collect();
     let stem = |p: &str| match p.len().checked_sub(4).and_then(|k| p.get(k..)) {
         Some(e) if e.eq_ignore_ascii_case(".pdf") => p[..p.len() - 4].to_string(),
         _ => p.to_string(),
@@ -55,12 +59,11 @@ fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
         return false;
     }
     let names = names(files);
-    use std::os::unix::fs::MetadataExt;
     let (mut sizes, mut inputs) = (Vec::new(), std::collections::HashSet::new());
     for f in files {
         let m = std::fs::metadata(f).ok();
         sizes.push(m.as_ref().map_or(0, |m| m.len()));
-        inputs.extend(m.map(|m| (m.dev(), m.ino())));
+        inputs.extend(identity(std::path::Path::new(f)));
     }
     let good = std::sync::atomic::AtomicBool::new(true);
     blitzpdf::extract_many(
@@ -72,7 +75,7 @@ fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
             let r = r.and_then(|t| {
                 let path = std::path::Path::new(out).join(&names[k]);
                 // Not over an input: it may be mapped at this moment.
-                if std::fs::metadata(&path).is_ok_and(|m| inputs.contains(&(m.dev(), m.ino()))) {
+                if identity(&path).is_some_and(|i| inputs.contains(&i)) {
                     return Err(format!("{} is an input file", path.display()));
                 }
                 let w = write_file(&path, |f| t.write_to(f));
@@ -86,6 +89,17 @@ fn batch(out: &OsStr, files: &[&OsStr], threads: usize) -> bool {
         },
     );
     good.into_inner()
+}
+
+/// The same for two paths to one file.
+#[cfg(unix)]
+fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(path).ok()
 }
 
 /// `--tables`: every table as tab-separated lines; `--images`: every picture as a file.
@@ -125,9 +139,11 @@ fn parts(path: &OsStr, threads: usize, tables: bool, images: Option<&OsStr>) -> 
 
 /// The C entry point. std's own one first reads /proc/self/maps, installs signal
 /// handlers and more, which takes as long as the text of a short paper.
+#[cfg(unix)]
 #[cfg_attr(not(test), export_name = "main")]
 #[cfg_attr(test, allow(dead_code))]
 extern "C" fn start(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
     // SAFETY: the C runtime passes `argc` valid strings that live forever; the
     // other calls take no memory of ours. As in std, a missing standard stream
     // becomes /dev/null (1 = F_GETFD, 2 = O_RDWR), or the first file we open
@@ -142,6 +158,25 @@ extern "C" fn start(argc: i32, argv: *const *const std::ffi::c_char) -> i32 {
         let args = (1..argc.max(1) as usize).map(|i| OsStr::from_bytes(CStr::from_ptr(*argv.add(i)).to_bytes()));
         _exit(std::panic::catch_unwind(|| real_main(args)).unwrap_or(101))
     }
+}
+
+#[cfg(not(unix))]
+fn main() {
+    let args = std::env::args_os().skip(1).map(|a| &*Box::leak(a.into_boxed_os_str()));
+    std::process::exit(real_main(args))
+}
+
+/// Standard output without the line buffer of `std::io::stdout`.
+#[cfg(unix)]
+fn output() -> std::mem::ManuallyDrop<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: descriptor 1 is not used by anything else in this program, and
+    // `ManuallyDrop` keeps it open.
+    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) })
+}
+#[cfg(not(unix))]
+fn output() -> Box<std::io::BufWriter<std::io::Stdout>> {
+    Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout()))
 }
 
 fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
@@ -211,13 +246,10 @@ fn real_main(mut a: impl Iterator<Item = &'static OsStr>) -> i32 {
         println!("{:.3} {:.3}", t[0], t[t.len() / 2]);
         return 0;
     }
-    // `std::io::stdout` would push everything through a line buffer.
-    use std::os::fd::FromRawFd;
-    // SAFETY: descriptor 1 is not used by anything else in this program, and
-    // `ManuallyDrop` keeps it open.
-    let mut out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+    let mut out = output();
     let done = Map::open(path).map_err(|e| e.to_string()).and_then(|m| {
         let done = blitzpdf::extract_to(&m, threads, &mut *out).map_err(|e| e.to_string());
+        std::io::Write::flush(&mut *out).map_err(|e| e.to_string())?;
         m.whole()?; // the better explanation if both went wrong
         done
     });
@@ -235,6 +267,7 @@ mod tests {
     use super::*;
 
     /// A link planted in the output folder must not lead the text elsewhere.
+    #[cfg(unix)]
     #[test]
     fn links_are_not_followed() {
         let dir = std::env::temp_dir().join(format!("blitzpdf-out-{}", std::process::id()));

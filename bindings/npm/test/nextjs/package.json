@@ -1,0 +1,7 @@
+{
+  "name": "blitzpdf-nextjs-test",
+  "private": true,
+  "scripts": { "build": "next build", "start": "next start" },
+  "dependencies": { "next": "latest", "react": "latest", "react-dom": "latest" },
+  "devDependencies": { "typescript": "^5", "@types/react": "latest", "@types/node": "latest" }
+}

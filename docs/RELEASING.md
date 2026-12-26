@@ -9,9 +9,12 @@ that comes out differently on purpose is not a break, but it must be in the chan
 3. Safe: the damaged files of [CONTRIBUTING.md](../CONTRIBUTING.md#hostile-files) with a seed never used before and at least 100,000
    files, once with AddressSanitizer.
 4. Did the public interface change? `cargo doc --no-deps` and compare with the last release. That decides the number.
-5. In one pull request: the version in `Cargo.toml` and `Cargo.lock`, and in `CHANGELOG.md` the heading "Unreleased" becomes the version
+5. In one pull request: the version in `Cargo.toml`, `bindings/ffi/Cargo.toml` and both `Cargo.lock`, `bindings/python/VERSION`,
+   `bindings/npm/package.json` and the links in `README.md`, and in `CHANGELOG.md` the heading "Unreleased" becomes the version
    and the date.
 6. `cargo publish --dry-run`, then `cargo package --list`: no PDFs, nothing private, nothing large that is not needed.
-7. After the merge: `git tag -s vX.Y.Z && git push origin vX.Y.Z`, then a GitHub release with the text of the changelog.
+7. After the merge: `git tag -s vX.Y.Z && git push origin vX.Y.Z`, which makes the GitHub release with
+   the wheels and the npm package (`.github/workflows/release.yml`). It also publishes them on PyPI and npm if the repository variables
+   `PUBLISH_PYPI` and `PUBLISH_NPM` are `yes`; each shop must first be told to trust that workflow ("trusted publisher").
 8. `cargo publish`. This cannot be undone, only yanked.
 9. If it fixes a security problem: publish the advisory, and say which versions have the problem.

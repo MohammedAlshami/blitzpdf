@@ -68,12 +68,14 @@ fn job(
     mut run: impl for<'d> FnMut(&'d Doc<'d>, &'d [Leaf<'d>]) -> Done,
 ) -> Result<Done, &'static str> {
     let prof = std::env::var_os("BLITZ_PROF").is_some();
-    let t0 = std::time::Instant::now();
+    // Not asked for unless wanted: WebAssembly has no clock.
+    let t0 = prof.then(std::time::Instant::now);
+    let since = || t0.map_or(Default::default(), |t| t.elapsed());
     let mut doc = Doc::load(data, true)?;
-    let t1 = t0.elapsed();
+    let t1 = since();
     loop {
         let mut leaves = doc.leaves();
-        let t2 = t0.elapsed();
+        let t2 = since();
         let mut d = run(&doc, &leaves);
         if d.lied {
             leaves = doc.pages_as_leaves();
@@ -102,7 +104,7 @@ fn job(
             #[cfg(prof)]
             prof::dump();
             if prof {
-                eprintln!("open {t1:?}  pages {:?}  text+join {:?}", t2 - t1, t0.elapsed() - t2);
+                eprintln!("open {t1:?}  pages {:?}  text+join {:?}", t2 - t1, since() - t2);
             }
             return Ok(d);
         }
