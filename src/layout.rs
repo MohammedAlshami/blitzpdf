@@ -1140,3 +1140,31 @@ fn spread(all: &mut [Char]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-page file with this content, without an index: `Doc` finds the objects.
+    fn page(content: &str) -> Vec<u8> {
+        format!(
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>endobj\n\
+             5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n\
+             4 0 obj<</Length {}>>stream\n{content}\nendstream endobj\ntrailer<</Root 1 0 R>>\n",
+            content.len()
+        )
+        .into_bytes()
+    }
+
+    /// Text placed beyond what an i32 can count, on every side.
+    #[test]
+    fn places_far_away() {
+        for v in ["99999999999", "-99999999999", "4294967290", "340282350000000000000000000000000000000"] {
+            for at in [format!("{v} 700"), format!("50 {v}"), format!("{v} {v}")] {
+                let l = layout(&page(&format!("BT /F 12 Tf {at} Td (ab) Tj ET")), 1).ok().unwrap();
+                assert_eq!(l.pages[0].chars.iter().map(|c| c.ch).collect::<String>(), "ab", "{at}");
+            }
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! The few vector kernels, each next to a plain fallback with equal results.
-//! All pointers handed in must have 32 readable bytes on the side accessed.
+//! All pointers handed in must have 32 bytes in bounds on the side accessed,
+//! and one more: `hits` looks at the byte before, `skim` at the one behind.
 use crate::lex;
 
 const INV10: [f32; 20] = [

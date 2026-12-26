@@ -3,10 +3,16 @@
 Flipping bytes of a finished PDF mostly breaks its compression, and what lies behind is never reached. So the damage is done to the
 objects while they are still text: numbers, names, references, operators, font programs, index rows. Then the streams are compressed
 again and a correct index is written, or a slightly wrong one. PACK is a row of (u32 length, file)."""
-import random, re, struct, sys, zlib
+import hashlib, random, re, struct, sys, zlib
+try: from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except ImportError: Cipher = None  # then only RC4
 
-sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from bombs import sfnt
+
+def sfnt(tables):
+    out, at = b"\0\1\0\0" + len(tables).to_bytes(2, "big") + bytes(6), 12 + 16 * len(tables); body = b""
+    for t, b in tables.items(): out += t + bytes(4) + (at + len(body)).to_bytes(4, "big") + len(b).to_bytes(4, "big"); body += b
+    return out + body
+
 
 ODD = [b"0", b"-1", b"1", b"2", b"7", b"16", b"255", b"256", b"257", b"4095", b"32767", b"65535", b"65536", b"16777217", b"2147483647", b"2147483648", b"4294967295",
        b"4294967296", b"9223372036854775807", b"18446744073709551615", b"-9223372036854775808", b"99999999999999999999999", b".", b"-.", b"0.00000000000000001", b"1e9",
@@ -160,7 +166,58 @@ def lzw(d):
     bits += "0" * (-len(bits) % 8); return int(bits, 2).to_bytes(len(bits) // 8, "big") if bits else b""
 
 
-def pack(r, d, b):
+FILL = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+
+
+def rc4(k, d):
+    s, j, o = list(range(256)), 0, bytearray()
+    for i in range(256): j = (j + s[i] + k[i % len(k)]) & 255; s[i], s[j] = s[j], s[i]
+    i = j = 0
+    for b in d: i = (i + 1) & 255; j = (j + s[i]) & 255; s[i], s[j] = s[j], s[i]; o.append(b ^ s[(s[i] + s[j]) & 255])
+    return bytes(o)
+
+
+def aes(k, iv, d):
+    e = Cipher(algorithms.AES(k), modes.CBC(iv)).encryptor(); return e.update(d) + e.finalize()
+
+
+def lock(r):
+    """Encryption with an empty password: the dictionary, and what encrypts the data of object n."""
+    md5 = lambda b: hashlib.md5(b).digest()
+    kind = r.choice(["40", "128", "V2", "AESV2", "R5", "R6"] if Cipher else ["40", "128", "V2"])
+    hexed = lambda **e: b"".join(b"/%s<%s>" % (k.encode(), v.hex().encode()) for k, v in e.items())
+    if kind[0] == "R":
+        def digest(salt):
+            k, i = hashlib.sha256(salt).digest(), 0
+            while kind == "R6":
+                e = aes(k[:16], k[16:32], k * 64); k = [hashlib.sha256, hashlib.sha384, hashlib.sha512][sum(e[:16]) % 3](e).digest(); i += 1
+                if i >= 64 and e[-1] <= i - 32: break
+            return k[:32]
+        key, a, b = r.randbytes(32), r.randbytes(8), r.randbytes(8)
+        d = b"<</Filter/Standard/V 5/R %s/Length 256/P -44/CF<</StdCF<</CFM/AESV3>>>>/StmF/StdCF/StrF/StdCF" % kind[1:].encode()
+        d += hexed(O=bytes(48), OE=bytes(32), U=digest(a) + a + b, UE=aes(digest(b), bytes(16), key), Perms=aes(key, bytes(16), b"\xd4\xff\xff\xff\xff\xff\xff\xffTadbrand"))
+    else:
+        rev, n = {"40": (2, 5), "128": (3, 16)}.get(kind, (4, 16)); O = r.randbytes(32)
+        key = md5(FILL + O + b"\xd4\xff\xff\xff" + bytes(range(16)))
+        for _ in range(50 if rev > 2 else 0): key = md5(key[:n])
+        key = key[:n]
+        if rev == 2: U = rc4(key, FILL)
+        else:
+            U = md5(FILL + bytes(range(16)))
+            for i in range(20): U = rc4(bytes(c ^ i for c in key), U)
+            U += bytes(16)
+        d = b"<</Filter/Standard/V %d/R %d/Length %d/P -44" % ({2: 1, 3: 2, 4: 4}[rev], rev, 8 * n) + hexed(O=O, U=U)
+        if rev == 4: d += b"/CF<</StdCF<</CFM/%s/Length 16>>>>/StmF/StdCF/StrF/StdCF" % kind.encode()
+    def seal(num, b):
+        if kind[0] != "R": k = md5(key + struct.pack("<I", num)[:3] + b"\0\0" + (b"sAlT" if kind == "AESV2" else b""))[:min(16, len(key) + 5)]
+        else: k = key
+        if kind[0] not in "RA": return rc4(k, b)
+        p = 16 - len(b) % 16; b = bytes(16) + aes(k, bytes(16), b + bytes([p]) * p)
+        return b[:r.randrange(len(b) + 1)] if r.random() < .03 else b
+    return d + b">>", seal
+
+
+def pack(r, d, b, seal=lambda b: b):
     """The stream object, by one of the ways to encode it."""
     k = r.random(); f = b"/Filter/FlateDecode"
     if k < .72: b = zlib.compress(b, r.choice([0, 1, 9]))
@@ -173,14 +230,18 @@ def pack(r, d, b):
         b = bytearray(b)
         for _ in range(r.choice([1, 4])): b[r.randrange(len(b))] ^= 1 << r.randrange(8)
         b = bytes(b[:r.randrange(1, len(b) + 1)] if r.random() < .3 else b)
+    b = seal(b)
     n = len(b) if r.random() < .95 else r.choice([0, 1, len(b) + 9, 1 << 40])
     d = d.rstrip()
     return (d[:-2] if d.endswith(b">>") else d) + b"/Length %d%s>>stream\n" % (n, f) + b + b"\nendstream"
 
 
 def write(r, o):
-    out, at, inner, enc = bytearray(b"%PDF-1.7\n"), {}, {}, b""
-    lone = [n for n, (d, b) in o.items() if b is None]
+    out, at, inner, enc, seal = bytearray(b"%PDF-1.7\n"), {}, {}, b"", lambda n, b: b
+    if r.random() < .2:
+        d, seal = lock(r); d = damage(r, d) if r.random() < .15 else d
+        o = {**o, 89: (d, None)}; enc = b"/ID[<%s><00>]/Encrypt 89 0 R" % bytes(range(16)).hex().encode()
+    lone = [n for n, (d, b) in o.items() if b is None and n != 89]
     streams = r.random() < .4  # an index stream, and dictionaries in object streams
     if streams:
         some = r.sample(lone, len(lone) * 2 // 3)
@@ -191,7 +252,7 @@ def write(r, o):
     order = list(o); r.shuffle(order)
     for n in order:
         d, b = o[n]; at[n] = len(out)
-        out += b"%d 0 obj\n" % n + (d if b is None else pack(r, d, b)) + b"\nendobj\n"
+        out += b"%d 0 obj\n" % n + (d if b is None else pack(r, d, b, lambda b: seal(n, b))) + b"\nendobj\n"
     for n in list(at):
         if r.random() < .004: at[n] = r.choice([0, at[n] + 1, len(out), 9999999999])
     x = len(out); root = b"/Root 1 0 R"
@@ -205,7 +266,7 @@ def write(r, o):
             for q in rows: data += b"\2" + bytes((a - c) & 255 for a, c in zip(q, prev)); prev = q
             parm = b"/DecodeParms<</Predictor 12/Columns %d>>" % k
         if r.random() < .08: data = damage(r, data)
-        d = b"/Type/XRef/Size %d/W[%d %d %d]%s%s" % (size, *w, root, parm); c = zlib.compress(data)
+        d = b"/Type/XRef/Size %d/W[%d %d %d]%s%s%s" % (size, *w, root, enc, parm); c = zlib.compress(data)
         if r.random() < .1: d = damage(r, d)
         out += b"91 0 obj<<%s/Filter/FlateDecode/Length %d>>stream\n" % (d, len(c)) + c + b"\nendstream endobj\n"
     else:

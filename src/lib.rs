@@ -19,6 +19,13 @@ mod simd;
 pub mod table;
 mod tables;
 
+#[cfg(all(test, guard))]
+#[path = "../tools/hostile/guard.rs"]
+mod guard;
+#[cfg(all(test, guard))]
+#[global_allocator]
+static ALLOC: guard::Guard = guard::Guard;
+
 pub use batch::{extract_many, Extracted};
 pub use doc::Doc;
 use doc::{Leaf, Node};

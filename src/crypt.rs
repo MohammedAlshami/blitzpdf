@@ -514,6 +514,8 @@ mod ni {
 
 /// The hash of revisions 5 and 6 (ISO 32000-2, algorithm 2.B) for an empty
 /// user password.
+// The loop ends by `break`.
+#[allow(clippy::while_immutable_condition)]
 fn hash(r6: bool, salt: &[u8]) -> [u8; 32] {
     let mut k = sha256(salt);
     let (mut n, mut round, mut e) = (32, 0, Vec::with_capacity(64 * 64));

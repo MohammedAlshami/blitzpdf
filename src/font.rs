@@ -395,9 +395,6 @@ fn code(b: &[u8]) -> u32 {
     b.iter().fold(0, |a, &c| a << 8 | c as u32)
 }
 
-/// Most mappings read from one table. Codes have two bytes, so real tables
-/// stay far below; ranges written to be expanded over and over do not.
-
 /// Calls `f(code, packed text, "")` for each mapping of a ToUnicode CMap, or
 /// `f(code, 0, text)` if the text is too long to pack. Returns the work done.
 fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
@@ -417,6 +414,8 @@ fn cmap(b: &[u8], mut f: impl FnMut(u32, u64, &str)) -> usize {
 }
 /// Most assignments that ranges, however many, can lead to: there are 65536
 /// two-byte codes, but a few bytes of a hostile file could ask for billions.
+/// Most mappings read from one table. Codes have two bytes, so real tables
+/// stay far below; ranges written to be expanded over and over do not.
 const FUEL: usize = 1 << 20;
 
 fn cmap_block(b: &[u8], mut i: usize, mut range: bool, fuel: &mut usize, f: &mut impl FnMut(u32, u64, &str)) -> usize {

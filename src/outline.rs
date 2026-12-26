@@ -1055,6 +1055,31 @@ impl Run1<'_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encrypt(b: &[u8], mut key: u16) -> Vec<u8> {
+        let one = |&c: &u8| {
+            let v = c ^ (key >> 8) as u8;
+            key = (v as u16).wrapping_add(key).wrapping_mul(52845).wrapping_add(22719);
+            v
+        };
+        b.iter().map(one).collect()
+    }
+
+    /// A length of 2^64 - 1 is what `uint` makes of too many digits: the end
+    /// must not come before the start.
+    #[test]
+    fn type1_lengths() {
+        for (n, glyphs) in [("3", 1), ("18446744073709551615", 0), ("99999999999999999999999", 0), ("4000", 0)] {
+            let body = format!("xxxx/CharStrings 1 dict dup begin\n/A {n} RD abc ND end");
+            let font = [&b"%!PS\n/Encoding 256 array\ndup 65 /A put\nreadonly def\ncurrentfile eexec "[..], &encrypt(body.as_bytes(), 55665)].concat();
+            assert_eq!(Type1::new(font).map_or(0, |t| t.glyphs.len()), glyphs, "{n}");
+        }
+    }
+}
+
 // -------------------------------------------------------------- the picture
 
 /// Side of the little picture a glyph is recognised from.
